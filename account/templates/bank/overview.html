@@ -1,0 +1,127 @@
+{% extends "bank/base.html" %}
+{% load bank_extras %}
+{% block content %}
+<section class="hero-grid" aria-label="Welcome and total balance">
+  <div class="card hero-card">
+    <p class="eyebrow">{% now "l, j F Y" %}</p>
+    <h2 class="hero-title">Welcome back, {{ user.get_username }}</h2>
+    <p class="muted">Every figure on this page is calculated from the PostgreSQL database — when the page loads and again after each live banking event.</p>
+    <div class="quick-actions" aria-label="Quick banking actions">
+      <a class="btn btn-primary" href="{% url 'bank:deposit' %}"><svg class="icon" aria-hidden="true"><use href="#i-deposit"></use></svg>Deposit</a>
+      <a class="btn btn-secondary" href="{% url 'bank:withdrawal' %}"><svg class="icon" aria-hidden="true"><use href="#i-withdraw"></use></svg>Withdraw</a>
+      <a class="btn btn-secondary" href="{% url 'bank:transfer' %}"><svg class="icon" aria-hidden="true"><use href="#i-transfer"></use></svg>Transfer</a>
+    </div>
+  </div>
+
+  <div class="card balance-card">
+    <div class="card-head">
+      <span class="icon-badge"><svg class="icon" aria-hidden="true"><use href="#i-wallet"></use></svg></span>
+      <span class="muted">Total balance</span>
+    </div>
+    <p class="balance-value" data-summary="total-balance">{{ summary.total_balance|money }}</p>
+    <p class="muted small" data-live-text="summary.account_count" data-live-unit="account" data-live-prefix="Across ">Across {{ summary.account_count }} account{{ summary.account_count|pluralize }}</p>
+  </div>
+</section>
+
+<section class="stat-grid" aria-label="Financial summary">
+  <article class="card stat-card">
+    <div class="stat-top"><span class="icon-badge"><svg class="icon" aria-hidden="true"><use href="#i-accounts"></use></svg></span><span class="muted">Total accounts</span></div>
+    <p class="stat-value" data-live-text="summary.account_count">{{ summary.account_count }}</p>
+    <p class="muted small">Stored in the database</p>
+  </article>
+  <article class="card stat-card">
+    <div class="stat-top"><span class="icon-badge is-success"><svg class="icon" aria-hidden="true"><use href="#i-deposit"></use></svg></span><span class="muted">Total deposits</span></div>
+    <p class="stat-value" data-live-text="summary.deposits.amount">{{ summary.deposits.amount|money }}</p>
+    <p class="muted small" data-live-text="summary.deposits.count" data-live-unit="deposit">{{ summary.deposits.count }} deposit{{ summary.deposits.count|pluralize }}</p>
+  </article>
+  <article class="card stat-card">
+    <div class="stat-top"><span class="icon-badge is-warning"><svg class="icon" aria-hidden="true"><use href="#i-withdraw"></use></svg></span><span class="muted">Total withdrawals</span></div>
+    <p class="stat-value" data-live-text="summary.withdrawals.amount">{{ summary.withdrawals.amount|money }}</p>
+    <p class="muted small" data-live-text="summary.withdrawals.count" data-live-unit="withdrawal">{{ summary.withdrawals.count }} withdrawal{{ summary.withdrawals.count|pluralize }}</p>
+  </article>
+  <article class="card stat-card">
+    <div class="stat-top"><span class="icon-badge is-primary"><svg class="icon" aria-hidden="true"><use href="#i-transfer"></use></svg></span><span class="muted">Total transfers</span></div>
+    <p class="stat-value" data-live-text="summary.transfers.amount">{{ summary.transfers.amount|money }}</p>
+    <p class="muted small" data-live-text="summary.transfers.count" data-live-unit="transfer" data-live-suffix=" · each counted once">{{ summary.transfers.count }} transfer{{ summary.transfers.count|pluralize }} · each counted once</p>
+  </article>
+</section>
+
+<section class="split-grid">
+  <article class="card" aria-labelledby="recent-title">
+    <div class="section-head">
+      <h2 id="recent-title">Recent transactions</h2>
+      <a class="link" href="{% url 'bank:transactions' %}">View all <svg class="icon icon-sm" aria-hidden="true"><use href="#i-arrow-right"></use></svg></a>
+    </div>
+    <div data-live-recent="overview">
+    {% if recent %}
+      <ul class="txn-list" data-live-recent-list>
+        {% for txn in recent %}
+          <li class="txn-row">
+            <span class="txn-icon is-{{ txn.direction }}" aria-hidden="true">
+              <svg class="icon"><use href="#i-{% if txn.type == 'DEPOSIT' %}deposit{% elif txn.type == 'WITHDRAWAL' %}withdraw{% else %}transfer{% endif %}"></use></svg>
+            </span>
+            <span class="txn-main">
+              <strong>{{ txn.type_label }}</strong>
+              <span class="muted small">{{ txn.reference }} · {{ txn.account_number }} · <time datetime="{{ txn.created_at|date:'c' }}">{{ txn.created_at|date:"j M Y, H:i" }} UTC</time></span>
+            </span>
+            <span class="txn-amount is-{{ txn.direction }}">{% if txn.direction == "in" %}+{% else %}−{% endif %}{{ txn.amount|money }}
+              <span class="muted small">Balance {{ txn.balance_after|money }}</span>
+            </span>
+          </li>
+        {% endfor %}
+      </ul>
+    {% else %}
+      <div class="empty-state" data-live-recent-empty>
+        <svg class="icon icon-lg" aria-hidden="true"><use href="#i-inbox"></use></svg>
+        <h3>No transactions yet</h3>
+        <p class="muted">Deposits, withdrawals and transfers will appear here once they are committed.</p>
+      </div>
+    {% endif %}
+    </div>
+  </article>
+
+  <article class="card live-card" aria-labelledby="live-title">
+    <div class="section-head">
+      <h2 id="live-title">Live connection</h2>
+      <span class="ws-pill" data-ws-status data-state="connecting">
+        <span class="ws-dot" aria-hidden="true"></span><span data-ws-label>Connecting…</span>
+      </span>
+    </div>
+    <p class="muted small">Staff WebSocket feed at <code>/ws/notifications/</code>, authenticated with your current session.</p>
+    <div class="live-actions">
+      <button class="btn btn-secondary btn-sm" type="button" data-ws-ping disabled>Send ping</button>
+      <button class="btn btn-ghost btn-sm" type="button" data-ws-retry hidden>Reconnect</button>
+      <span class="muted small" data-ws-ping-result aria-live="polite"></span>
+    </div>
+
+    <div class="section-head subhead-row">
+      <h3>Recent live notifications</h3>
+      <a class="link" href="{% url 'bank:notifications' %}">Open feed <svg class="icon icon-sm" aria-hidden="true"><use href="#i-arrow-right"></use></svg></a>
+    </div>
+    <ul class="live-list" data-live-list aria-live="polite"></ul>
+    <div class="empty-state compact" data-live-empty>
+      <svg class="icon icon-lg" aria-hidden="true"><use href="#i-bell"></use></svg>
+      <p class="muted small">No live notifications in this browser session yet.</p>
+    </div>
+    <p class="note small">Notifications are best-effort and kept only in this browser tab's session — they are not a permanent history. Use Transaction History for stored records.</p>
+  </article>
+</section>
+
+<section class="card" aria-labelledby="labs-title">
+  <div class="section-head">
+    <h2 id="labs-title">Practical Labs</h2>
+    <a class="link" href="{% url 'bank:labs' %}">Open labs <svg class="icon icon-sm" aria-hidden="true"><use href="#i-arrow-right"></use></svg></a>
+  </div>
+  <div class="lab-grid">
+    {% for lab in labs %}
+      <a class="lab-card" href="{% url 'bank:labs' %}">
+        <span class="icon-badge is-primary"><svg class="icon" aria-hidden="true"><use href="#i-{{ lab.icon }}"></use></svg></span>
+        <span class="lab-number">Lab {{ lab.number }}</span>
+        <strong>{{ lab.title }}</strong>
+        <span class="muted small">{{ lab.summary }}</span>
+        <code class="lab-source">{{ lab.source }}</code>
+      </a>
+    {% endfor %}
+  </div>
+</section>
+{% endblock %}

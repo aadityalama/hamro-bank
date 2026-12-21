@@ -1,0 +1,9 @@
+{% load bank_extras %}<div class="account-panel" data-account-panel="{{ field_name }}" aria-live="polite">
+  <p class="account-panel-title">{{ title }}</p>
+  <div class="account-panel-body"{% if not account %} hidden{% endif %} data-panel-body>
+    <div><span class="muted small">Account holder</span><strong data-panel-name>{{ account.name }}</strong></div>
+    <div><span class="muted small">Account number</span><strong class="account-number" data-panel-number>{{ account.number }}</strong></div>
+    <div><span class="muted small">{{ balance_label }}</span><strong class="panel-balance" data-panel-balance>{% if account %}{{ account.balance|money }}{% endif %}</strong></div>
+  </div>
+  <p class="muted small" data-panel-empty{% if account %} hidden{% endif %}>Select an account to see its holder and balance.</p>
+</div>

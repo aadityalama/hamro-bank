@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<!--
+  Step 14E.1: banking.js keeps the form page alive while it submits, so the notification sound can
+  play in the tab that made the operation. Fake sounds API, fake fetch, recorded navigation.
+  Run by account.tests.SoundHarnessTests in headless Chrome; results go into <pre id="results">.
+-->
+<html lang="en">
+<head><meta charset="utf-8"><title>Submit sound tests</title></head>
+<body>
+<div id="stage"></div>
+<pre id="results">pending</pre>
+<script>
+"use strict";
+let calls, unlock, audio, allowedKinds, soundUntil, reply;
+window.BankSounds = { instance: {
+  allowed: (kind) => allowedKinds.includes(kind),
+  audioState: () => audio,
+  unlock: () => unlock(),
+  remaining: () => Math.max(0, soundUntil - performance.now()),
+} };
+window.fetch = (url, options) => { calls.push(["fetch", url, options.method, String(options.body)]); return reply(); };
+HTMLFormElement.prototype.submit = function () { calls.push(["native"]); };
+</script>
+<script src="../static/bank/js/banking.js"></script>
+<script>
+"use strict";
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const RECEIPT = new URL("?receipt=signed-token", location.href).href;
+const answer = (over) => Promise.resolve({ ok: true, redirected: true, url: RECEIPT, ...over });
+const wentTo = () => calls.filter((c) => c[0] === "go");
+const names = () => calls.map((c) => c[0]);
+BankForms.go = (url) => calls.push(["go", url, performance.now()]);
+
+function form(op) {
+  calls = []; audio = "running"; unlock = async () => true; allowedKinds = ["deposit", "withdrawal", "transfer"]; soundUntil = 0; reply = () => answer();
+  document.getElementById("stage").innerHTML = `<form data-op-form data-op="${op}" action="/dashboard/${op}/" method="post">
+    <input type="hidden" name="csrfmiddlewaretoken" value="csrf"><input type="hidden" name="token" value="t:1">
+    <input name="amount" value="500.00" data-amount><button type="submit" data-submit><span data-submit-label data-busy-label="Working…">Go</span></button></form>`;
+  BankForms.init(document);
+  const el = document.querySelector("[data-op-form]");
+  return { submit() { const e = new Event("submit", { cancelable: true, bubbles: true }); el.dispatchEvent(e); return e.defaultPrevented; }, button: el.querySelector("[data-submit]") };
+}
+
+const tests = {};
+function test(name, fn) { tests[name] = fn; }
+function check(c, m) { if (!c) throw new Error(m); }
+function eq(a, e, m) { const x = JSON.stringify(a), y = JSON.stringify(e); if (x !== y) throw new Error(`${m}: expected ${y}, got ${x}`); }
+
+for (const op of ["deposit", "withdrawal", "transfer"]) {
+  test(`${op}: the page stays until its sound has finished, then opens the receipt`, async () => {
+    const f = form(op);
+    reply = async () => { await sleep(30); soundUntil = performance.now() + 420; return answer(); }; // event arrived: tone playing
+    const ends = performance.now() + 450;
+    eq(f.submit(), true, "the page is not thrown away");
+    await sleep(200);
+    eq(names(), ["fetch"], "still here while the sound plays");
+    check(f.button.disabled, "button stays disabled");
+    await sleep(700);
+    eq(names(), ["fetch", "go"], "one request, one navigation");
+    eq(calls[0].slice(1), [`/dashboard/${op}/`, "POST", "csrfmiddlewaretoken=csrf&token=t%3A1&amount=500.00"], "exactly the form's own data");
+    eq(wentTo()[0][1], RECEIPT, "receipt");
+    check(wentTo()[0][2] >= ends - 40, "not cut off");
+  });
+}
+
+test("an event that arrives just after the response is still heard", async () => {
+  const f = form("deposit"); f.submit();
+  await sleep(200); eq(wentTo().length, 0, "waiting for the event");
+  soundUntil = performance.now() + 300;
+  await sleep(250); eq(wentTo().length, 0, "sound still playing");
+  await sleep(300); eq(wentTo().length, 1, "then the receipt");
+});
+
+test("another tab played it (or no event came): the receipt opens after a short bounded wait", async () => {
+  const f = form("deposit"); f.submit();
+  await sleep(700);
+  eq(names(), ["fetch", "go"], "receipt opened");
+});
+
+test("an idempotent replay sends no event: the receipt opens at once", async () => {
+  const f = form("deposit"); reply = () => answer({ url: `${RECEIPT}&replayed=1` }); f.submit();
+  await sleep(60);
+  eq(names(), ["fetch", "go"], "no waiting");
+});
+
+test("the first click is on Submit: the request waits until audio has started, so the event is heard", async () => {
+  const f = form("deposit"); unlock = async () => { await sleep(100); return true; };
+  eq(f.submit(), true, "handled in the page");
+  await sleep(60); eq(calls, [], "not sent while audio is still starting");
+  await sleep(900); eq(names(), ["fetch", "go"], "then sent once");
+});
+
+test("audio stays blocked: one normal submit after a short bounded wait", async () => {
+  const refused = form("deposit"); unlock = async () => false; refused.submit();
+  await sleep(20); eq(names(), ["native"], "refused");
+  const pending = form("deposit"); unlock = () => new Promise(() => {}); pending.submit(); // Firefox leaves resume() pending
+  await sleep(300); eq(names(), [], "waiting");
+  await sleep(200); eq(names(), ["native"], "gave up waiting; nothing was sent twice");
+});
+
+test("no audio support, muted or category off: the normal submit is untouched", async () => {
+  const without = form("deposit"); audio = "unsupported";
+  eq(without.submit(), false, "unsupported: browser submits as before");
+  const off = form("withdrawal"); allowedKinds = [];
+  eq(off.submit(), false, "switched off: browser submits as before");
+  const instance = window.BankSounds.instance; const none = form("transfer");
+  window.BankSounds.instance = undefined;
+  try { eq(none.submit(), false, "no sounds.js: browser submits as before"); } finally { window.BankSounds.instance = instance; }
+  await sleep(50);
+  eq(calls, [], "no fetch");
+});
+
+test("anything but a receipt falls back to one normal submit", async () => {
+  const cases = {
+    "validation error": () => answer({ ok: false, redirected: false, url: location.href }),
+    "server error": () => answer({ ok: false, redirected: false, url: location.href }),
+    "login page": () => answer({ url: new URL("/login/?next=/dashboard/deposit/", location.href).href }),
+    "another origin": () => answer({ url: "https://example.org/?receipt=x" }),
+    "network failure": () => Promise.reject(new TypeError("offline")),
+  };
+  for (const [name, fn] of Object.entries(cases)) {
+    const f = form("deposit"); reply = fn; f.submit();
+    await sleep(60);
+    eq(names(), ["fetch", "native"], name);
+  }
+});
+
+test("a double submit sends one request", async () => {
+  const f = form("transfer"); f.submit(); eq(f.submit(), true, "second blocked");
+  await sleep(700);
+  eq(names(), ["fetch", "go"], "once");
+});
+
+(async () => {
+  const results = [];
+  for (const [name, fn] of Object.entries(tests)) {
+    try { await fn(); results.push({ name, ok: true }); }
+    catch (error) { results.push({ name, ok: false, error: String(error && error.stack || error) }); }
+  }
+  document.getElementById("stage").replaceChildren();
+  document.getElementById("results").textContent = "RESULTS:" + JSON.stringify(results);
+})();
+</script>
+</body>
+</html>

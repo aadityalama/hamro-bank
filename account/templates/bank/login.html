@@ -1,0 +1,68 @@
+{% load static %}<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0B1120">
+  <title>Sign in · Banking Concurrency Lab</title>
+  <link rel="stylesheet" href="{% static 'bank/css/app.css' %}">
+</head>
+<body class="auth-body">
+  {% include "bank/partials/icons.html" %}
+  <main class="auth-shell">
+    <section class="auth-intro" aria-label="About this lab">
+      <span class="brand-mark brand-mark-lg"><svg class="icon" aria-hidden="true"><use href="#i-logo"></use></svg></span>
+      <h1>Banking Transaction &amp; Concurrency Lab</h1>
+      <p class="muted">A classroom workspace for transaction.atomic, row locking, idempotency, F expressions and real-time notifications over Django Channels and Redis.</p>
+      <ul class="auth-points">
+        <li><svg class="icon icon-sm" aria-hidden="true"><use href="#i-check"></use></svg>PostgreSQL-backed banking services</li>
+        <li><svg class="icon icon-sm" aria-hidden="true"><use href="#i-check"></use></svg>Live WebSocket notifications</li>
+        <li><svg class="icon icon-sm" aria-hidden="true"><use href="#i-check"></use></svg>Six hands-on practical labs</li>
+      </ul>
+      <p class="note small">Educational project — not a real banking platform.</p>
+    </section>
+
+    <section class="card auth-card" aria-labelledby="signin-title">
+      <h2 id="signin-title">Staff sign in</h2>
+      <p class="muted small">Use your Django staff account.</p>
+
+      {% if form.non_field_errors %}
+        <div class="alert alert-error" role="alert">
+          <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
+          <div>{% for error in form.non_field_errors %}<p>{{ error }}</p>{% endfor %}</div>
+        </div>
+      {% endif %}
+      {% if next and user.is_authenticated %}
+        <div class="alert alert-warning" role="alert">
+          <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
+          <p>Your account cannot open that page. Sign in with a staff account.</p>
+        </div>
+      {% endif %}
+
+      <form method="post" action="{% url 'bank:login' %}" class="form" novalidate data-login-form>
+        {% csrf_token %}
+        <div class="field">
+          <label for="id_username">Username</label>
+          <input type="text" name="username" id="id_username" autocomplete="username" autocapitalize="none"
+                 spellcheck="false" maxlength="150" required autofocus value="{{ form.username.value|default:'' }}"
+                 {% if form.username.errors %}aria-invalid="true" aria-describedby="username-error"{% endif %}>
+          {% for error in form.username.errors %}<p class="field-error" id="username-error">{{ error }}</p>{% endfor %}
+        </div>
+        <div class="field">
+          <label for="id_password">Password</label>
+          <input type="password" name="password" id="id_password" autocomplete="current-password" required
+                 {% if form.password.errors %}aria-invalid="true" aria-describedby="password-error"{% endif %}>
+          {% for error in form.password.errors %}<p class="field-error" id="password-error">{{ error }}</p>{% endfor %}
+        </div>
+        <input type="hidden" name="next" value="{{ next }}">
+        <button class="btn btn-primary btn-block" type="submit" data-submit>
+          <span data-submit-label>Sign in</span>
+        </button>
+      </form>
+      <p class="muted small auth-foot">Only active staff accounts can open the banking workspace.</p>
+    </section>
+  </main>
+  <script src="{% static 'bank/js/app.js' %}" defer></script>
+</body>
+</html>

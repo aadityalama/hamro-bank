@@ -1,0 +1,62 @@
+# Private environment files (only the placeholder example is shared)
+.env
+.env.*
+!.env.example
+*.env
+
+# Virtual environments
+myenv/
+venv/
+.venv/
+env/
+ENV/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Django
+media/
+staticfiles/
+
+# Databases, backups and data exports
+*.sqlite3
+*.sqlite3-*
+*.db
+*.dump
+*.sql
+*.sql.gz
+*.rdb
+backups/
+exports/
+
+# Logs and temporary files
+*.log
+logs/
+tmp/
+temp/
+*.tmp
+*.bak
+*.swp
+*~
+
+# Private credentials
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+credentials*.json
+secrets*
+cookies*.txt
+
+# OS / editor / local tools
+.DS_Store
+._*
+.vscode/
+.idea/
+.claude/

@@ -1,0 +1,5 @@
+<div class="account-actions" aria-label="Actions for {{ account.account_number }}">
+  <a class="btn btn-secondary btn-sm" href="{% url 'bank:deposit' %}?account={{ account.pk }}"><svg class="icon icon-sm" aria-hidden="true"><use href="#i-deposit"></use></svg>Deposit<span class="sr-only"> to {{ account.account_number }}</span></a>
+  <a class="btn btn-secondary btn-sm" href="{% url 'bank:withdrawal' %}?account={{ account.pk }}"><svg class="icon icon-sm" aria-hidden="true"><use href="#i-withdraw"></use></svg>Withdraw<span class="sr-only"> from {{ account.account_number }}</span></a>
+  <a class="btn btn-secondary btn-sm" href="{% url 'bank:transfer' %}?from={{ account.pk }}"><svg class="icon icon-sm" aria-hidden="true"><use href="#i-transfer"></use></svg>Transfer<span class="sr-only"> from {{ account.account_number }}</span></a>
+</div>

@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<!--
+  Notification sound tests: account/static/bank/js/sounds.js with a fake AudioContext,
+  a fake localStorage shared between "tabs" and a fake Web Locks API.
+  Run by account.tests.SoundHarnessTests in headless Chrome; results go into <pre id="results">.
+-->
+<html lang="en">
+<head><meta charset="utf-8"><title>Sound tests</title></head>
+<body>
+<template id="controls">
+  <div data-sound-root data-sound-manual>
+    <button type="button" data-sound-toggle aria-expanded="false"><svg><use data-sound-icon href="#i-volume"></use></svg></button>
+    <div data-sound-panel hidden>
+      <input type="checkbox" data-sound-enabled>
+      <input type="range" min="0" max="100" step="5" data-sound-volume><output data-sound-volume-value></output>
+      <input type="checkbox" data-sound-chat><input type="checkbox" data-sound-banking>
+      <button type="button" data-sound-test="chat">Test chat</button>
+      <button type="button" data-sound-test="deposit">Test banking</button>
+      <p data-sound-status></p>
+    </div>
+  </div>
+</template>
+<div id="stage"></div>
+<pre id="results">pending</pre>
+<script src="../static/bank/js/sounds.js"></script>
+<script>
+"use strict";
+
+class FakeParam {
+  constructor(v) { this.value = v; this.events = []; }
+  setValueAtTime(v, t) { this.events.push(["set", v, t]); }
+  exponentialRampToValueAtTime(v, t) { this.events.push(["ramp", v, t]); }
+}
+class FakeAudioContext {
+  constructor() {
+    this.state = FakeAudioContext.startState; this.currentTime = 0; this.destination = { name: "speakers" };
+    this.oscillators = []; this.gains = []; this.onstatechange = null; FakeAudioContext.instances.push(this);
+  }
+  resume() { if (FakeAudioContext.allowResume) { this.state = "running"; if (this.onstatechange) this.onstatechange(); } return Promise.resolve(); }
+  createGain() { const g = { gain: new FakeParam(1), connect(to) { this.to = to; } }; this.gains.push(g); return g; }
+  createOscillator() {
+    const o = { type: "sine", frequency: new FakeParam(440), connect(to) { this.to = to; }, start(t) { this.started = t; }, stop(t) { this.stopped = t; } };
+    this.oscillators.push(o); return o;
+  }
+}
+FakeAudioContext.instances = []; FakeAudioContext.startState = "suspended"; FakeAudioContext.allowResume = true;
+
+class FakeStorage {
+  constructor() { this.map = new Map(); this.broken = false; }
+  getItem(k) { if (this.broken) throw new Error("denied"); return this.map.has(k) ? this.map.get(k) : null; }
+  setItem(k, v) { if (this.broken) throw new Error("denied"); this.map.set(k, String(v)); }
+}
+class FakeLocks {   // serialises callbacks per lock name, like navigator.locks
+  constructor() { this.chains = new Map(); this.requests = 0; }
+  request(name, cb) {
+    this.requests += 1;
+    const prev = this.chains.get(name) || Promise.resolve();
+    const run = prev.then(() => new Promise((r) => setTimeout(r, Math.random() * 5))).then(() => cb({ name }));
+    this.chains.set(name, run.catch(() => {}));
+    return run;
+  }
+}
+
+function tab(opts = {}) {
+  const win = new EventTarget();
+  const sounds = BankSounds.create({
+    win, storage: opts.storage === undefined ? new FakeStorage() : opts.storage, locks: opts.locks === undefined ? null : opts.locks,
+    AudioContextImpl: opts.audio === undefined ? FakeAudioContext : opts.audio, now: opts.now,
+  });
+  const ctx = FakeAudioContext.instances[FakeAudioContext.instances.length - 1];
+  return { win, sounds, ctx };
+}
+async function unlockByGesture(t) { t.win.dispatchEvent(new Event("pointerdown")); await settle(); }
+async function settle() { for (let i = 0; i < 6; i += 1) await new Promise((r) => setTimeout(r, 2)); }
+function freqs(ctx) { return ctx.oscillators.map((o) => o.frequency.value); }
+
+const tests = {};
+function test(name, fn) { tests[name] = fn; }
+function check(c, m) { if (!c) throw new Error(m); }
+function eq(a, e, m) { const x = JSON.stringify(a), y = JSON.stringify(e); if (x !== y) throw new Error(`${m}: expected ${y}, got ${x}`); }
+
+test("defaults and validation of saved preferences", async () => {
+  eq(BankSounds.cleanPrefs(null), { enabled: true, volume: 0.6, chat: true, banking: true }, "defaults");
+  eq(BankSounds.cleanPrefs({ enabled: "yes", volume: 7, chat: false, banking: 1, extra: 1 }), { enabled: true, volume: 1, chat: false, banking: true }, "cleaned");
+  eq(BankSounds.cleanPrefs({ volume: -3 }).volume, 0, "volume clamped low");
+  const storage = new FakeStorage();
+  storage.setItem(BankSounds.PREFS_KEY, "{not json");
+  eq(tab({ storage }).sounds.prefs(), BankSounds.DEFAULTS, "corrupt storage falls back to defaults");
+});
+
+test("preferences are saved in localStorage and follow other tabs", async () => {
+  const storage = new FakeStorage();
+  const a = tab({ storage });
+  a.sounds.setPrefs({ volume: 0.3, chat: false });
+  eq(JSON.parse(storage.getItem(BankSounds.PREFS_KEY)), { enabled: true, volume: 0.3, chat: false, banking: true }, "saved");
+  const b = tab({ storage });
+  eq(b.sounds.prefs().volume, 0.3, "new tab loads them");
+  storage.setItem(BankSounds.PREFS_KEY, JSON.stringify({ enabled: false, volume: 0.3, chat: false, banking: true }));
+  let notified = 0; b.sounds.onChange(() => { notified += 1; });
+  b.win.dispatchEvent(Object.assign(new Event("storage"), { key: BankSounds.PREFS_KEY }));
+  eq(b.sounds.prefs().enabled, false, "other tab's change applied");
+  eq(notified, 1, "listeners told");
+});
+
+test("autoplay: nothing plays (or is queued) until a user gesture unlocks audio", async () => {
+  const storage = new FakeStorage();
+  const t = tab({ storage });
+  eq(t.ctx.state, "suspended", "browser starts suspended");
+  eq(await t.sounds.notify("chat", "m1"), false, "locked: no sound");
+  eq(t.ctx.oscillators.length, 0, "nothing scheduled");
+  eq(storage.getItem(BankSounds.PLAYED_KEY), null, "not claimed, so an unlocked tab may still play it");
+  await unlockByGesture(t);
+  eq(t.ctx.state, "running", "unlocked by pointerdown");
+  eq(await t.sounds.notify("chat", "m2"), true, "plays after unlock");
+  eq(t.ctx.oscillators.length, 2, "m1 was not played late");
+});
+
+test("a browser that allows autoplay plays without a gesture", async () => {
+  FakeAudioContext.startState = "running";
+  try {
+    const t = tab({});
+    eq(await t.sounds.notify("deposit", "e1"), true, "plays immediately");
+  } finally { FakeAudioContext.startState = "suspended"; }
+});
+
+test("each event type has its own short, soft, original tone", async () => {
+  const t = tab({}); await unlockByGesture(t);
+  for (const [kind, id] of [["chat", "c"], ["deposit", "d"], ["withdrawal", "w"], ["transfer", "t"]]) {
+    const before = t.ctx.oscillators.length;
+    check(await t.sounds.notify(kind, id), `${kind} played`);
+    const notes = t.ctx.oscillators.slice(before);
+    eq(notes.map((o) => o.frequency.value), BankSounds.TONES[kind].map((n) => n[0]), `${kind} notes`);
+    check(Math.max(...notes.map((o) => o.stopped)) - t.ctx.currentTime <= 0.5, `${kind} lasts at most 0.5 s`);
+  }
+  const peaks = t.ctx.gains.flatMap((g) => g.gain.events.filter((e) => e[0] === "ramp").map((e) => e[1]));
+  check(Math.max(...peaks) <= 0.3, "soft peak level");
+  check(new Set(Object.values(BankSounds.TONES).map((n) => JSON.stringify(n))).size === 4, "four different tones");
+});
+
+test("master mute, per-category switches and volume", async () => {
+  const t = tab({}); await unlockByGesture(t);
+  t.sounds.setPrefs({ enabled: false });
+  eq(await t.sounds.notify("chat", "a"), false, "muted: chat");
+  eq(await t.sounds.notify("deposit", "b"), false, "muted: banking");
+  t.sounds.setPrefs({ enabled: true, chat: false });
+  eq(await t.sounds.notify("chat", "c"), false, "chat switched off");
+  eq(await t.sounds.notify("transfer", "d"), true, "banking still on");
+  t.sounds.setPrefs({ chat: true, banking: false });
+  eq(await t.sounds.notify("withdrawal", "e"), false, "banking switched off");
+  eq(await t.sounds.notify("chat", "f"), true, "chat on again");
+  t.sounds.setPrefs({ banking: true, volume: 0.5 });
+  eq(t.ctx.gains[0].gain.value, 0.25, "master gain follows volume (squared curve)");
+  t.sounds.setPrefs({ volume: 0 });
+  eq(await t.sounds.notify("chat", "g"), false, "volume 0: silent");
+  eq(await t.sounds.notify("unknown", "h"), false, "unknown kind ignored");
+  eq(await t.sounds.notify("chat", ""), false, "an id is required");
+});
+
+test("duplicate events in one tab play once", async () => {
+  const t = tab({}); await unlockByGesture(t);
+  const results = [await t.sounds.notify("chat", "dup"), await t.sounds.notify("chat", "dup"), await t.sounds.notify("chat", "dup")];
+  eq(results, [true, false, false], "only the first");
+  eq(await t.sounds.notify("deposit", "dup"), true, "same id in another category is a different event");
+});
+
+test("two tabs with Web Locks: exactly one plays each event", async () => {
+  const storage = new FakeStorage(), locks = new FakeLocks();
+  const a = tab({ storage, locks }), b = tab({ storage, locks });
+  await unlockByGesture(a); await unlockByGesture(b);
+  let total = 0;
+  for (let i = 0; i < 20; i += 1) {
+    const r = await Promise.all([a.sounds.notify("chat", `m${i}`), b.sounds.notify("chat", `m${i}`)]);
+    eq(r.filter(Boolean).length, 1, `event m${i} played once`);
+    total += r.filter(Boolean).length;
+  }
+  eq(total, 20, "20 events, 20 sounds");
+  check(locks.requests >= 40, "claims went through the lock");
+});
+
+test("two tabs without Web Locks (fallback): the second tab sees the claim", async () => {
+  const storage = new FakeStorage();
+  const a = tab({ storage, locks: null }), b = tab({ storage, locks: null });
+  await unlockByGesture(a); await unlockByGesture(b);
+  eq(await a.sounds.notify("deposit", "e9"), true, "first tab");
+  eq(await b.sounds.notify("deposit", "e9"), false, "second tab");
+});
+
+test("a locked tab does not steal the sound from an unlocked tab", async () => {
+  const storage = new FakeStorage(), locks = new FakeLocks();
+  const locked = tab({ storage, locks }), open = tab({ storage, locks });
+  await unlockByGesture(open);
+  eq(await locked.sounds.notify("chat", "x1"), false, "locked tab skips");
+  eq(await open.sounds.notify("chat", "x1"), true, "unlocked tab plays");
+});
+
+test("allowed and remaining: what the money forms use to keep the page alive for its sound", async () => {
+  const t = tab({});
+  eq(t.sounds.remaining(), 0, "locked: silent");
+  await unlockByGesture(t);
+  eq([t.sounds.allowed("deposit"), t.sounds.allowed("unknown"), t.sounds.remaining()], [true, false, 0], "nothing playing yet");
+  for (const kind of ["deposit", "withdrawal", "transfer"]) {
+    await t.sounds.notify(kind, `r-${kind}`);
+    const last = Math.max(...t.ctx.oscillators.map((o) => o.stopped));
+    check(Math.abs(t.sounds.remaining() - (last - t.ctx.currentTime) * 1000) < 0.001, `${kind}: until its last note stops`);
+    check(t.sounds.remaining() > 0 && t.sounds.remaining() < 500, `${kind}: short`);
+    t.ctx.currentTime += 1;
+    eq(t.sounds.remaining(), 0, `${kind}: finished`);
+  }
+  t.sounds.setPrefs({ banking: false });
+  eq([t.sounds.allowed("deposit"), t.sounds.allowed("chat")], [false, true], "category off");
+  t.sounds.setPrefs({ banking: true, enabled: false });
+  eq(t.sounds.allowed("deposit"), false, "muted");
+});
+
+test("claimed ids expire and the list stays bounded", async () => {
+  let clock = 1_000_000;
+  const storage = new FakeStorage();
+  const t = tab({ storage, now: () => clock }); await unlockByGesture(t);
+  await t.sounds.notify("chat", "old");
+  clock += 11 * 60 * 1000;
+  for (let i = 0; i < 350; i += 1) await t.sounds.notify("deposit", `n${i}`);
+  const map = JSON.parse(storage.getItem(BankSounds.PLAYED_KEY));
+  check(!("chat:old" in map), "entries older than 10 minutes removed");
+  check(Object.keys(map).length <= 300, `bounded (${Object.keys(map).length})`);
+});
+
+test("works without localStorage and without Web Audio", async () => {
+  const storage = new FakeStorage(); storage.broken = true;
+  const t = tab({ storage }); await unlockByGesture(t);
+  eq(await t.sounds.notify("chat", "s1"), true, "plays without storage");
+  eq(await t.sounds.notify("chat", "s1"), false, "still deduplicated in the tab");
+  const none = tab({ audio: null });
+  eq(none.sounds.audioState(), "unsupported", "reported as unsupported");
+  eq(await none.sounds.notify("chat", "s2"), false, "no error, no sound");
+  eq(await none.sounds.test("chat"), false, "test button: no error");
+});
+
+test("Test Sound unlocks audio and plays even when muted", async () => {
+  const t = tab({});
+  t.sounds.setPrefs({ enabled: false });
+  eq(await t.sounds.test("chat"), true, "plays");
+  eq(t.ctx.state, "running", "the click unlocked audio");
+  eq(t.sounds.debug.played().pop(), { kind: "chat", id: null, test: true }, "logged as a test");
+});
+
+test("settings control: renders, saves, mutes, Escape closes", async () => {
+  const stage = document.getElementById("stage");
+  stage.replaceChildren(document.getElementById("controls").content.cloneNode(true));
+  const root = stage.querySelector("[data-sound-root]");
+  const storage = new FakeStorage();
+  const t = tab({ storage });
+  BankSounds.bindControls(root, t.sounds);
+  const q = (n) => root.querySelector(`[data-sound-${n}]`);
+  q("toggle").click();
+  check(!q("panel").hidden && q("toggle").getAttribute("aria-expanded") === "true", "opened");
+  eq([q("enabled").checked, q("volume").value, q("volume-value").textContent, q("chat").checked, q("banking").checked], [true, "60", "60%", true, true], "rendered");
+  check(q("status").textContent.includes("first click"), "explains the autoplay rule");
+  q("volume").value = "35"; q("volume").dispatchEvent(new Event("input"));
+  eq(JSON.parse(storage.getItem(BankSounds.PREFS_KEY)).volume, 0.35, "volume saved");
+  q("banking").checked = false; q("banking").dispatchEvent(new Event("change"));
+  eq(t.sounds.prefs().banking, false, "banking switch saved");
+  q("enabled").checked = false; q("enabled").dispatchEvent(new Event("change"));
+  eq([q("volume").disabled, q("chat").disabled, q("toggle").dataset.muted, q("icon").getAttribute("href")], [true, true, "true", "#i-volume-off"], "muted look");
+  check(q("status").textContent.startsWith("Muted"), "muted status");
+  root.querySelector('[data-sound-test="deposit"]').click();
+  await settle();
+  eq(t.sounds.debug.played().pop().kind, "deposit", "banking test sound");
+  document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+  check(q("panel").hidden && document.activeElement === q("toggle"), "Escape closed it and returned focus");
+});
+
+(async () => {
+  const results = [];
+  for (const [name, fn] of Object.entries(tests)) {
+    try { await fn(); results.push({ name, ok: true }); }
+    catch (error) { results.push({ name, ok: false, error: String(error && error.stack || error) }); }
+  }
+  document.getElementById("stage").replaceChildren();
+  document.getElementById("results").textContent = "RESULTS:" + JSON.stringify(results);
+})();
+</script>
+</body>
+</html>

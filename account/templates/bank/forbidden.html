@@ -1,0 +1,26 @@
+{% load static %}<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Access denied · Banking Concurrency Lab</title>
+  <link rel="stylesheet" href="{% static 'bank/css/app.css' %}">
+</head>
+<body class="auth-body">
+  {% include "bank/partials/icons.html" %}
+  <main class="auth-shell auth-shell-single">
+    <section class="card auth-card">
+      <div class="empty-state">
+        <span class="icon-badge is-error icon-badge-lg"><svg class="icon" aria-hidden="true"><use href="#i-lock"></use></svg></span>
+        <h1 class="h2">Staff access only</h1>
+        <p class="muted">You are signed in as <strong>{{ user.get_username }}</strong>, but this workspace is limited to active staff accounts.</p>
+        <form method="post" action="{% url 'bank:logout' %}">
+          {% csrf_token %}
+          <button class="btn btn-primary" type="submit">Sign out</button>
+        </form>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

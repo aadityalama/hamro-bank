@@ -1,0 +1,140 @@
+{% extends "bank/base.html" %}
+{% load static bank_extras %}
+{% block content %}
+<section class="card history-filters" aria-labelledby="filters-title">
+  <div class="section-head">
+    <h2 id="filters-title">Search &amp; filters</h2>
+    <span class="muted small">All dates and times are in {{ timezone_label }}</span>
+  </div>
+  {% if form.errors %}
+    <div class="alert alert-warning" role="alert">
+      <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
+      <span>Some filters were not valid and have been ignored. Check the highlighted field{{ form.errors|length|pluralize }}.</span>
+    </div>
+  {% endif %}
+  <form class="filter-grid" method="get" action="{% url 'bank:transactions' %}" role="search" aria-label="Filter transactions" data-history-form novalidate>
+    {% for field in form %}
+      <div class="field filter-{{ field.name }}{% if field.errors %} has-error{% endif %}">
+        <label for="{{ field.id_for_label }}">{{ field.label }}</label>
+        {{ field }}
+        {% if field.errors %}<p class="field-error" id="{{ field.id_for_label }}-error">{% for e in field.errors %}{{ e }} {% endfor %}</p>{% endif %}
+      </div>
+    {% endfor %}
+    <div class="filter-actions">
+      <button class="btn btn-primary" type="submit"><svg class="icon icon-sm" aria-hidden="true"><use href="#i-search"></use></svg>Apply filters</button>
+      <a class="btn btn-ghost" href="{% url 'bank:transactions' %}">Clear filters</a>
+    </div>
+  </form>
+</section>
+
+<section aria-labelledby="summary-title" data-live-region="history-summary">
+  <div class="scope-line">
+    <h2 id="summary-title" class="sr-only">Summary</h2>
+    {% if filters_active %}
+      <span class="scope-badge is-filtered">Filtered</span>
+      <span class="muted small" data-scope>Totals below cover only matching records: {{ scope|join:" · " }}</span>
+    {% else %}
+      <span class="scope-badge">All records</span>
+      <span class="muted small" data-scope>Totals below cover every transaction stored in PostgreSQL.</span>
+    {% endif %}
+  </div>
+  <div class="stat-grid history-stats">
+    <article class="card stat-card">
+      <div class="stat-top"><span class="icon-badge"><svg class="icon" aria-hidden="true"><use href="#i-history"></use></svg></span><span class="muted">Transaction records</span></div>
+      <p class="stat-value" data-summary="records">{{ summary.records }}</p>
+      <p class="muted small">Rows{% if filters_active %} matching{% endif %} · {{ summary.operations }} operation{{ summary.operations|pluralize }}{% if total_records is not None %} · {{ total_records }} in total{% endif %}</p>
+    </article>
+    <article class="card stat-card">
+      <div class="stat-top"><span class="icon-badge is-success"><svg class="icon" aria-hidden="true"><use href="#i-deposit"></use></svg></span><span class="muted">Deposits</span></div>
+      <p class="stat-value" data-summary="deposits">{{ summary.deposits.amount|money }}</p>
+      <p class="muted small">{{ summary.deposits.count }} operation{{ summary.deposits.count|pluralize }} · 1 record each</p>
+    </article>
+    <article class="card stat-card">
+      <div class="stat-top"><span class="icon-badge is-warning"><svg class="icon" aria-hidden="true"><use href="#i-withdraw"></use></svg></span><span class="muted">Withdrawals</span></div>
+      <p class="stat-value" data-summary="withdrawals">{{ summary.withdrawals.amount|money }}</p>
+      <p class="muted small">{{ summary.withdrawals.count }} operation{{ summary.withdrawals.count|pluralize }} · 1 record each</p>
+    </article>
+    <article class="card stat-card">
+      <div class="stat-top"><span class="icon-badge is-primary"><svg class="icon" aria-hidden="true"><use href="#i-transfer"></use></svg></span><span class="muted">Transfers</span></div>
+      <p class="stat-value" data-summary="transfers">{{ summary.transfers.amount|money }}</p>
+      <p class="muted small" data-summary="transfer-counts">{{ summary.transfers.count }} operation{{ summary.transfers.count|pluralize }} · {{ summary.transfers.records }} record{{ summary.transfers.records|pluralize }} (each transfer counted once)</p>
+      {% if summary.transfers.unlinked_in %}<p class="muted small">{{ summary.transfers.unlinked_in }} incoming record{{ summary.transfers.unlinked_in|pluralize }} without a stored link to the sending side {{ summary.transfers.unlinked_in|pluralize:"is,are" }} not counted as extra operations.</p>{% endif %}
+    </article>
+  </div>
+</section>
+
+<section class="card" aria-labelledby="results-title" data-live-region="history-results">
+  <div class="section-head">
+    <div>
+      <h2 id="results-title">Transactions</h2>
+      <p class="muted small" data-result-count>{% if paginator.count %}Showing {{ page_obj.start_index }}–{{ page_obj.end_index }} of {{ paginator.count }} matching record{{ paginator.count|pluralize }} · newest first{% else %}0 matching records{% endif %}</p>
+    </div>
+  </div>
+
+  {% if rows %}
+    <table class="history-table">
+      <caption class="sr-only">Transactions, newest first. Times in {{ timezone_label }}.</caption>
+      <thead>
+        <tr>
+          <th scope="col">Reference</th>
+          <th scope="col">Type</th>
+          <th scope="col">Account</th>
+          <th scope="col" class="num">Amount</th>
+          <th scope="col" class="num">Balance after</th>
+          <th scope="col">Date &amp; time ({{ timezone_label }})</th>
+          <th scope="col"><span class="sr-only">Actions</span></th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for txn in rows %}
+          <tr class="history-row">
+            <td class="cell-ref" data-label="Reference"><span class="mono">{{ txn.reference }}</span></td>
+            <td class="cell-type" data-label="Type">
+              <span class="type-chip is-{{ txn.direction }}"><svg class="icon icon-sm" aria-hidden="true"><use href="#i-{{ txn.icon }}"></use></svg>{{ txn.type_label }}</span>
+            </td>
+            <td class="cell-account" data-label="Account">
+              <a class="link-plain" href="{% url 'bank:account_detail' txn.account_id %}"><span class="mono">{{ txn.account_number }}</span></a>
+              <span class="muted small holder">{{ txn.account_name }}</span>
+            </td>
+            <td class="num cell-amount" data-label="Amount"><span class="txn-amount is-{{ txn.direction }}">{{ txn.sign }}{{ txn.amount|money }}</span></td>
+            <td class="num cell-balance" data-label="Balance after">{{ txn.balance_after|money }}</td>
+            <td class="cell-date" data-label="Date & time"><time datetime="{{ txn.created_at|date:'c' }}">{{ txn.created_at|date:"j M Y, H:i:s" }}</time></td>
+            <td class="cell-action"><a class="btn btn-secondary btn-sm" href="{% url 'bank:transaction_detail' txn.pk %}">View details<span class="sr-only"> for {{ txn.reference }}</span></a></td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+
+    {% if paginator.num_pages > 1 %}
+      <nav class="pagination" aria-label="Transaction pages">
+        {% if prev_url %}<a class="btn btn-secondary btn-sm" href="{{ prev_url }}" rel="prev">Previous</a>{% else %}<span class="btn btn-secondary btn-sm" aria-disabled="true">Previous</span>{% endif %}
+        <ol class="page-numbers">
+          {% for p in pages %}
+            {% if p.ellipsis %}<li><span class="page-gap" aria-hidden="true">…</span></li>
+            {% elif p.number == page_obj.number %}<li><span class="page-link is-current" aria-current="page">{{ p.number }}</span></li>
+            {% else %}<li><a class="page-link" href="{{ p.url }}" aria-label="Page {{ p.number }}">{{ p.number }}</a></li>{% endif %}
+          {% endfor %}
+        </ol>
+        {% if next_url %}<a class="btn btn-secondary btn-sm" href="{{ next_url }}" rel="next">Next</a>{% else %}<span class="btn btn-secondary btn-sm" aria-disabled="true">Next</span>{% endif %}
+        <span class="muted small page-info">Page {{ page_obj.number }} of {{ paginator.num_pages }}</span>
+      </nav>
+    {% endif %}
+  {% elif filters_active %}
+    <div class="empty-state">
+      <svg class="icon icon-lg" aria-hidden="true"><use href="#i-search"></use></svg>
+      <h3>No transactions match these filters</h3>
+      <p class="muted">Try a wider date range, another account or a different search.</p>
+      <a class="btn btn-secondary" href="{% url 'bank:transactions' %}">Clear filters</a>
+    </div>
+  {% else %}
+    <div class="empty-state">
+      <svg class="icon icon-lg" aria-hidden="true"><use href="#i-inbox"></use></svg>
+      <h3>No transactions yet</h3>
+      <p class="muted">Deposits, withdrawals and transfers appear here once they are committed.</p>
+      <a class="btn btn-secondary" href="{% url 'bank:deposit' %}">Make a deposit</a>
+    </div>
+  {% endif %}
+  <p class="note small history-note">Read-only view. Transactions cannot be edited or deleted here — every change to money goes through the banking services and creates new records.</p>
+</section>
+{% endblock %}
+{% block scripts %}<script src="{% static 'bank/js/history.js' %}" defer></script>{% endblock %}

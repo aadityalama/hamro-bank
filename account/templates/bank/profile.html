@@ -1,0 +1,24 @@
+{% extends "bank/base.html" %}
+{% block content %}
+<section class="card profile-card">
+  <div class="profile-head">
+    <span class="avatar avatar-lg" aria-hidden="true">{{ user.get_username|slice:":1"|upper }}</span>
+    <div>
+      <h2>{{ user.get_username }}</h2>
+      <p class="muted">{% if user.is_superuser %}Superuser · {% endif %}Staff member</p>
+    </div>
+  </div>
+  <dl class="detail-list">
+    <div><dt>Username</dt><dd>{{ user.get_username }}</dd></div>
+    <div><dt>Email</dt><dd>{{ user.email|default:"Not set" }}</dd></div>
+    <div><dt>Access</dt><dd>Active staff {% if user.is_superuser %}· superuser{% endif %}</dd></div>
+    <div><dt>Last login</dt><dd>{% if user.last_login %}{{ user.last_login|date:"j M Y, H:i" }} UTC{% else %}—{% endif %}</dd></div>
+    <div><dt>This session expires</dt><dd>{{ session_expiry|date:"j M Y, H:i" }} UTC</dd></div>
+    <div><dt>Authentication</dt><dd>Django session (HttpOnly cookie, never readable by page scripts)</dd></div>
+  </dl>
+  <p class="muted small">Profile details are managed in Django Admin. This page is read-only.</p>
+  <div class="quick-actions">
+    <a class="btn btn-secondary" href="{% url 'admin:index' %}"><svg class="icon" aria-hidden="true"><use href="#i-admin"></use></svg>Open Django Admin</a>
+  </div>
+</section>
+{% endblock %}

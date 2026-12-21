@@ -1,0 +1,138 @@
+{% extends "bank/base.html" %}
+{% load static bank_extras %}
+{% block content %}
+{% if receipt %}
+  <section class="card receipt-card" role="status" aria-labelledby="receipt-title" tabindex="-1" data-receipt>
+    <div class="receipt-head">
+      <span class="icon-badge is-success icon-badge-lg"><svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg></span>
+      <div>
+        <p class="eyebrow">{% if replayed %}Already processed{% else %}Committed to PostgreSQL{% endif %}</p>
+        <h2 id="receipt-title">{% if receipt.operation == "DEPOSIT" %}Deposit{% elif receipt.operation == "WITHDRAWAL" %}Withdrawal{% else %}Transfer{% endif %} {% if replayed %}was already completed{% else %}successful{% endif %}</h2>
+        {% if replayed %}<p class="muted small">This form had already been submitted, so it was not run again. No money moved a second time.</p>{% endif %}
+      </div>
+    </div>
+    <dl class="receipt-grid">
+      <div class="receipt-ref"><dt>Transaction reference</dt><dd data-receipt-reference>{{ receipt.reference }}</dd></div>
+      <div><dt>Amount</dt><dd>{{ receipt.amount|money }}</dd></div>
+      {% if receipt.operation == "TRANSFER" %}
+        <div><dt>From</dt><dd><span class="account-number">{{ receipt.lines.0.account_number }}</span> · {{ receipt.lines.0.account_name }}</dd></div>
+        <div><dt>Sender balance after</dt><dd>{{ receipt.lines.0.balance_after|money }}</dd></div>
+        <div><dt>To</dt><dd><span class="account-number">{{ receipt.lines.1.account_number }}</span> · {{ receipt.lines.1.account_name }}</dd></div>
+        <div><dt>Receiver balance after</dt><dd>{{ receipt.lines.1.balance_after|money }}</dd></div>
+        <div><dt>Receiver reference</dt><dd>{{ receipt.related_reference }}</dd></div>
+      {% else %}
+        <div><dt>Account</dt><dd><span class="account-number">{{ receipt.lines.0.account_number }}</span> · {{ receipt.lines.0.account_name }}</dd></div>
+        <div><dt>Balance after</dt><dd>{{ receipt.lines.0.balance_after|money }}</dd></div>
+      {% endif %}
+      <div><dt>Completed</dt><dd><time datetime="{{ receipt.created_at|date:'c' }}">{{ receipt.created_at|date:"j M Y, H:i:s" }} UTC</time></dd></div>
+    </dl>
+    <p class="muted small">Refreshing this page only re-reads the stored result — it never repeats the operation.</p>
+  </section>
+{% elif receipt_missing %}
+  <div class="alert alert-warning" role="status"><svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg><span>That receipt is no longer available in this session. The stored transactions are unchanged.</span></div>
+{% endif %}
+
+<div class="op-layout">
+  <section class="card op-card" aria-labelledby="op-title">
+    <div class="op-head">
+      <span class="icon-badge {% if op == 'deposit' %}is-success{% elif op == 'withdrawal' %}is-warning{% else %}is-primary{% endif %}"><svg class="icon" aria-hidden="true"><use href="#i-{% if op == 'deposit' %}deposit{% elif op == 'withdrawal' %}withdraw{% else %}transfer{% endif %}"></use></svg></span>
+      <div>
+        <h2 id="op-title">{{ page_title }}</h2>
+        <p class="muted small">{% if op == "deposit" %}Add money to an account.{% elif op == "withdrawal" %}Take money out of an account. The server rejects any amount above the available balance.{% else %}Move money between two different accounts in one all-or-nothing database transaction.{% endif %}</p>
+      </div>
+    </div>
+
+    {% if not has_accounts %}
+      <div class="empty-state">
+        <svg class="icon icon-lg" aria-hidden="true"><use href="#i-inbox"></use></svg>
+        <h3>No accounts available</h3>
+        <p class="muted">Create an account first (Django Admin or <code>create_sample_accounts</code>).</p>
+      </div>
+    {% elif op == "transfer" and not can_transfer %}
+      <div class="empty-state">
+        <svg class="icon icon-lg" aria-hidden="true"><use href="#i-inbox"></use></svg>
+        <h3>A transfer needs two accounts</h3>
+        <p class="muted">Only one account exists, so there is nowhere to send money to.</p>
+      </div>
+    {% else %}
+      <form class="form op-form" method="post" action="{{ request.path }}" novalidate data-op-form data-op="{{ op }}">
+        {% csrf_token %}
+        {{ form.token }}
+        {% if form.non_field_errors %}
+          <div class="alert alert-error" role="alert" data-form-error tabindex="-1">
+            <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
+            <span>{% for error in form.non_field_errors %}{{ error }}{% if not forloop.last %} {% endif %}{% endfor %}</span>
+          </div>
+        {% elif form.errors %}
+          <div class="alert alert-error" role="alert" data-form-error tabindex="-1">
+            <svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg>
+            <span>Nothing was changed. Please correct the highlighted field{{ form.errors|length|pluralize }} and confirm again.</span>
+          </div>
+        {% endif %}
+
+        {% if op == "transfer" %}
+          <div class="field-pair">
+            <div class="field-stack">
+              {% include "bank/partials/form_field.html" with field=form.from_account %}
+              {% include "bank/partials/account_panel.html" with field_name="from_account" title="Sender" balance_label="Available balance" account=selected.from_account %}
+            </div>
+            <div class="field-stack">
+              {% include "bank/partials/form_field.html" with field=form.to_account %}
+              {% include "bank/partials/account_panel.html" with field_name="to_account" title="Receiver" balance_label="Current balance" account=selected.to_account %}
+            </div>
+          </div>
+        {% else %}
+          {% include "bank/partials/form_field.html" with field=form.account %}
+          {% if op == "deposit" %}
+            {% include "bank/partials/account_panel.html" with field_name="account" title="Account holder" balance_label="Current balance" account=selected.account %}
+          {% else %}
+            {% include "bank/partials/account_panel.html" with field_name="account" title="Account holder" balance_label="Available balance" account=selected.account %}
+          {% endif %}
+        {% endif %}
+
+        {% include "bank/partials/form_field.html" with field=form.amount hint="Positive amount, up to 2 decimal places (for example 250.00)." %}
+
+        <section class="op-summary" aria-labelledby="summary-title" data-summary>
+          <div class="op-summary-head">
+            <h3 id="summary-title">{% if op == "transfer" %}Transfer summary{% else %}Transaction summary{% endif %}</h3>
+            <span class="muted small">Preview · the server recalculates on confirm</span>
+          </div>
+          <dl class="summary-list" aria-live="polite">
+            {% if op == "transfer" %}
+              <div><dt>From</dt><dd data-sum="from">{% if selected.from_account %}{{ selected.from_account.number }}{% else %}—{% endif %}</dd></div>
+              <div><dt>To</dt><dd data-sum="to">{% if selected.to_account %}{{ selected.to_account.number }}{% else %}—{% endif %}</dd></div>
+              <div><dt>Transfer amount</dt><dd data-sum="amount">—</dd></div>
+              <div><dt>Sender balance after</dt><dd data-sum="from-after">—</dd></div>
+              <div><dt>Receiver balance after</dt><dd data-sum="to-after">—</dd></div>
+            {% else %}
+              <div><dt>Account</dt><dd data-sum="account">{% if selected.account %}{{ selected.account.number }}{% else %}—{% endif %}</dd></div>
+              <div><dt>{% if op == "deposit" %}Deposit{% else %}Withdrawal{% endif %} amount</dt><dd data-sum="amount">—</dd></div>
+              <div><dt>{% if op == "deposit" %}Current{% else %}Available{% endif %} balance</dt><dd data-sum="current">{% if selected.account %}{{ selected.account.balance|money }}{% else %}—{% endif %}</dd></div>
+              <div><dt>Balance after {% if op == "deposit" %}deposit{% else %}withdrawal{% endif %}</dt><dd data-sum="after">—</dd></div>
+            {% endif %}
+          </dl>
+          <p class="summary-warning" data-sum-warning hidden></p>
+        </section>
+
+        <button class="btn btn-primary btn-block btn-lg" type="submit" data-submit>
+          <span class="spinner" aria-hidden="true"></span>
+          <span data-submit-label data-busy-label="Processing {{ op }}…">Confirm {% if op == "deposit" %}Deposit{% elif op == "withdrawal" %}Withdrawal{% else %}Transfer{% endif %}</span>
+        </button>
+      </form>
+    {% endif %}
+  </section>
+
+  <aside class="card op-side" aria-labelledby="safety-title">
+    <h2 id="safety-title" class="section-title">How this stays safe</h2>
+    <ul class="safety-list">
+      <li><span class="icon-badge is-primary"><svg class="icon icon-sm" aria-hidden="true"><use href="#i-repeat"></use></svg></span><span><strong>Exactly once</strong><span class="muted small">A signed form token becomes a server-side idempotency key. Double-clicks, refreshes and retries reuse it, so the money moves once.</span></span></li>
+      <li><span class="icon-badge is-primary"><svg class="icon icon-sm" aria-hidden="true"><use href="#i-layers"></use></svg></span><span><strong>All or nothing</strong><span class="muted small"><code>services.{% if op == "withdrawal" %}withdraw{% else %}{{ op }}{% endif %}()</code> runs inside <code>transaction.atomic()</code>; any failure rolls everything back.</span></span></li>
+      <li><span class="icon-badge is-primary"><svg class="icon icon-sm" aria-hidden="true"><use href="#i-lock"></use></svg></span><span><strong>Row locks</strong><span class="muted small"><code>select_for_update()</code> locks the account{% if op == "transfer" %}s — lowest id first, so transfers never deadlock{% endif %} before the balance is checked.</span></span></li>
+      <li><span class="icon-badge is-primary"><svg class="icon icon-sm" aria-hidden="true"><use href="#i-check"></use></svg></span><span><strong>Server decides</strong><span class="muted small">Balances shown here are only a preview. The server re-reads them under the lock and rejects insufficient funds.</span></span></li>
+      <li><span class="icon-badge is-primary"><svg class="icon icon-sm" aria-hidden="true"><use href="#i-bell"></use></svg></span><span><strong>One notification</strong><span class="muted small">The live event is sent only after a successful COMMIT — never for failures or replays.</span></span></li>
+    </ul>
+  </aside>
+</div>
+{{ accounts_data|json_script:"op-accounts" }}
+{% endblock %}
+{% block scripts %}<script src="{% static 'bank/js/banking.js' %}" defer></script>{% endblock %}

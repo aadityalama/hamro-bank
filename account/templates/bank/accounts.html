@@ -1,0 +1,73 @@
+{% extends "bank/base.html" %}
+{% load bank_extras %}
+{% block content %}
+<section class="stat-grid accounts-stats" aria-label="Accounts summary">
+  <article class="card stat-card">
+    <div class="stat-top"><span class="icon-badge"><svg class="icon" aria-hidden="true"><use href="#i-accounts"></use></svg></span><span class="muted">Total accounts</span></div>
+    <p class="stat-value" data-accounts-total>{{ total_accounts }}</p>
+    <p class="muted small">Stored in PostgreSQL</p>
+  </article>
+  <article class="card stat-card stat-card-wide">
+    <div class="stat-top"><span class="icon-badge is-primary"><svg class="icon" aria-hidden="true"><use href="#i-wallet"></use></svg></span><span class="muted">Combined balance</span></div>
+    <p class="stat-value" data-accounts-balance>{{ total_balance|money }}</p>
+    <p class="muted small">Sum of every account balance, re-read from PostgreSQL after each live banking event</p>
+  </article>
+</section>
+
+<section class="card" aria-labelledby="accounts-title">
+  <div class="section-head accounts-head">
+    <div>
+      <h2 id="accounts-title">All accounts</h2>
+      <p class="muted small">{% if query %}{{ accounts|length }} of {{ total_accounts }} account{{ total_accounts|pluralize }} match “{{ query }}”{% else %}{{ total_accounts }} account{{ total_accounts|pluralize }}, sorted by account number{% endif %}</p>
+    </div>
+    <form class="search-form" method="get" action="{% url 'bank:accounts' %}" role="search">
+      <label class="sr-only" for="account-search">Search accounts by number or holder name</label>
+      <span class="search-input">
+        <svg class="icon icon-sm" aria-hidden="true"><use href="#i-search"></use></svg>
+        <input id="account-search" type="search" name="q" value="{{ query }}" maxlength="100" placeholder="Search number or holder" autocomplete="off">
+      </span>
+      <button class="btn btn-secondary btn-sm" type="submit">Search</button>
+      {% if query %}<a class="btn btn-ghost btn-sm" href="{% url 'bank:accounts' %}">Clear</a>{% endif %}
+    </form>
+  </div>
+
+  {% if accounts %}
+    <ul class="account-grid" aria-label="Accounts">
+      {% for account in accounts %}
+        <li class="account-card" data-live-account-card="{{ account.pk }}">
+          <div class="account-card-top">
+            <span class="icon-badge is-primary"><svg class="icon" aria-hidden="true"><use href="#i-accounts"></use></svg></span>
+            <div class="account-card-id">
+              <h3>{{ account.name }}</h3>
+              <span class="account-number">{{ account.account_number }}</span>
+            </div>
+          </div>
+          <div class="account-balance">
+            <span class="muted small">Current balance</span>
+            <strong data-live-field="balance_display">{{ account.balance|money }}</strong>
+          </div>
+          <dl class="account-meta">
+            <div><dt>Opened</dt><dd><time datetime="{{ account.created_at|date:'c' }}">{{ account.created_at|date:"j M Y" }}</time></dd></div>
+            <div><dt>Transactions</dt><dd data-live-field="transaction_count">{{ account.transaction_count }}</dd></div>
+          </dl>
+          <a class="btn btn-primary btn-sm btn-block" href="{% url 'bank:account_detail' account.pk %}">View account details<span class="sr-only"> for {{ account.account_number }}</span></a>
+          {% include "bank/partials/account_actions.html" %}
+        </li>
+      {% endfor %}
+    </ul>
+  {% elif query %}
+    <div class="empty-state">
+      <svg class="icon icon-lg" aria-hidden="true"><use href="#i-search"></use></svg>
+      <h3>No accounts match “{{ query }}”</h3>
+      <p class="muted">Search by account number (for example ACC001) or by the holder’s name.</p>
+      <a class="btn btn-secondary" href="{% url 'bank:accounts' %}">Show all accounts</a>
+    </div>
+  {% else %}
+    <div class="empty-state">
+      <svg class="icon icon-lg" aria-hidden="true"><use href="#i-inbox"></use></svg>
+      <h3>No accounts yet</h3>
+      <p class="muted">Accounts are created outside this dashboard (Django Admin or <code>create_sample_accounts</code>).</p>
+    </div>
+  {% endif %}
+</section>
+{% endblock %}

@@ -1,0 +1,127 @@
+{% extends "bank/base.html" %}
+{% block content %}
+<section class="card live-status-card" aria-labelledby="live-status-title" data-live-status data-state="connecting">
+  <div class="live-status-main">
+    <span class="icon-badge is-primary live-status-icon"><svg class="icon" aria-hidden="true"><use href="#i-radio"></use></svg></span>
+    <div class="live-status-text">
+      <div class="live-status-head">
+        <h2 id="live-status-title">Banking event connection</h2>
+        <span class="ws-pill" data-ws-status data-state="connecting">
+          <span class="ws-dot" aria-hidden="true"></span><span data-ws-label>Connecting…</span>
+        </span>
+      </div>
+      <p class="muted small" data-live-status-text role="status" aria-live="polite">Connecting to the staff banking feed…</p>
+    </div>
+  </div>
+  <button class="btn btn-secondary btn-sm" type="button" data-ws-retry hidden>
+    <svg class="icon icon-sm" aria-hidden="true"><use href="#i-repeat"></use></svg>Reconnect now
+  </button>
+</section>
+
+<section class="live-stats" aria-label="Live notification counters for this browser tab">
+  <article class="card stat-card">
+    <div class="stat-top"><span class="icon-badge"><svg class="icon" aria-hidden="true"><use href="#i-radio"></use></svg></span><span class="muted">Received</span></div>
+    <p class="stat-value" data-live-count="total">0</p>
+    <p class="muted small">Live events in this tab</p>
+  </article>
+  <article class="card stat-card">
+    <div class="stat-top"><span class="icon-badge is-success"><svg class="icon" aria-hidden="true"><use href="#i-deposit"></use></svg></span><span class="muted">Deposits</span></div>
+    <p class="stat-value" data-live-count="deposit">0</p>
+    <p class="muted small">Successful deposits</p>
+  </article>
+  <article class="card stat-card">
+    <div class="stat-top"><span class="icon-badge is-warning"><svg class="icon" aria-hidden="true"><use href="#i-withdraw"></use></svg></span><span class="muted">Withdrawals</span></div>
+    <p class="stat-value" data-live-count="withdrawal">0</p>
+    <p class="muted small">Successful withdrawals</p>
+  </article>
+  <article class="card stat-card">
+    <div class="stat-top"><span class="icon-badge is-primary"><svg class="icon" aria-hidden="true"><use href="#i-transfer"></use></svg></span><span class="muted">Transfers</span></div>
+    <p class="stat-value" data-live-count="transfer">0</p>
+    <p class="muted small">One per transfer (two records)</p>
+  </article>
+  <article class="card stat-card">
+    <div class="stat-top"><span class="icon-badge is-error"><svg class="icon" aria-hidden="true"><use href="#i-bell"></use></svg></span><span class="muted">Unread</span></div>
+    <p class="stat-value" data-live-count="unread">0</p>
+    <p class="muted small">Not yet marked as read</p>
+  </article>
+</section>
+
+<section class="card" aria-labelledby="feed-title">
+  <div class="section-head feed-head">
+    <div>
+      <h2 id="feed-title">Notification feed</h2>
+      <p class="muted small" data-feed-caption>Newest first · up to <span data-feed-limit>50</span> events kept in this tab</p>
+    </div>
+    <div class="feed-actions">
+      <button class="btn btn-secondary btn-sm" type="button" data-feed-mark-all disabled>
+        <svg class="icon icon-sm" aria-hidden="true"><use href="#i-check"></use></svg>Mark all as read
+      </button>
+      <button class="btn btn-ghost btn-sm" type="button" data-feed-clear disabled>
+        <svg class="icon icon-sm" aria-hidden="true"><use href="#i-close"></use></svg>Clear feed
+      </button>
+    </div>
+  </div>
+
+  <div class="filter-chips" role="group" aria-label="Show notifications of type">
+    <button class="chip" type="button" data-feed-filter="all" aria-pressed="true">All <span class="chip-count" data-filter-count="all">0</span></button>
+    <button class="chip is-deposit" type="button" data-feed-filter="deposit" aria-pressed="false">Deposit <span class="chip-count" data-filter-count="deposit">0</span></button>
+    <button class="chip is-withdrawal" type="button" data-feed-filter="withdrawal" aria-pressed="false">Withdrawal <span class="chip-count" data-filter-count="withdrawal">0</span></button>
+    <button class="chip is-transfer" type="button" data-feed-filter="transfer" aria-pressed="false">Transfer <span class="chip-count" data-filter-count="transfer">0</span></button>
+  </div>
+
+  <ol class="notif-feed" data-feed-list aria-label="Live notifications, newest first"></ol>
+
+  <div class="empty-state" data-feed-empty>
+    <span class="icon-badge is-primary icon-badge-lg"><svg class="icon" aria-hidden="true"><use href="#i-bell"></use></svg></span>
+    <h3>No live notifications yet</h3>
+    <p class="muted">Make a deposit, withdrawal or transfer — in this tab or another one — and it appears here the moment it is committed.</p>
+    <a class="btn btn-secondary" href="{% url 'bank:deposit' %}">Make a deposit</a>
+  </div>
+  <div class="empty-state compact" data-feed-filtered-empty hidden>
+    <svg class="icon icon-lg" aria-hidden="true"><use href="#i-search"></use></svg>
+    <p class="muted">No <span data-feed-filter-name>matching</span> notifications in this tab’s feed.</p>
+  </div>
+</section>
+
+<section class="card" aria-labelledby="compare-title">
+  <h2 id="compare-title" class="section-title">Live notifications are not transaction history</h2>
+  <div class="compare-grid">
+    <div class="compare-item">
+      <span class="icon-badge is-primary"><svg class="icon" aria-hidden="true"><use href="#i-radio"></use></svg></span>
+      <div>
+        <h3>This feed — session only</h3>
+        <ul class="compare-list muted small">
+          <li>Filled only by WebSocket events received while this tab is open.</li>
+          <li>Kept in this tab’s session storage (masked accounts, no balances or names) and cleared on logout or when the tab closes.</li>
+          <li>Best-effort: events sent while you were offline or disconnected are not replayed here.</li>
+          <li>Never rebuilt from the database — past transactions are never shown as delivered notifications.</li>
+        </ul>
+      </div>
+    </div>
+    <div class="compare-item">
+      <span class="icon-badge is-success"><svg class="icon" aria-hidden="true"><use href="#i-history"></use></svg></span>
+      <div>
+        <h3>Transaction History — permanent</h3>
+        <ul class="compare-list muted small">
+          <li>Every committed record, stored in PostgreSQL.</li>
+          <li>The authoritative source: balances and totals on the dashboard are re-read from it after each event and after a reconnect.</li>
+          <li>Read-only, searchable and paginated.</li>
+        </ul>
+        <a class="link" href="{% url 'bank:transactions' %}">Open Transaction History <svg class="icon icon-sm" aria-hidden="true"><use href="#i-arrow-right"></use></svg></a>
+      </div>
+    </div>
+  </div>
+</section>
+
+<dialog class="card confirm-dialog" data-clear-dialog aria-labelledby="clear-title" aria-describedby="clear-text">
+  <form method="dialog" class="confirm-form">
+    <span class="icon-badge is-warning"><svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg></span>
+    <h2 id="clear-title">Clear the notification feed?</h2>
+    <p id="clear-text" class="muted small">This removes <strong data-clear-count>0</strong> notification(s) and resets the counters in this browser tab. Transactions stored in PostgreSQL are not affected.</p>
+    <div class="confirm-actions">
+      <button class="btn btn-secondary" value="cancel" autofocus>Cancel</button>
+      <button class="btn btn-primary btn-danger" value="clear" data-clear-confirm>Clear feed</button>
+    </div>
+  </form>
+</dialog>
+{% endblock %}

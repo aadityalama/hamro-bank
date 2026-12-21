@@ -1,0 +1,72 @@
+{% extends "bank/base.html" %}
+{% load bank_extras %}
+{% block content %}
+<nav class="breadcrumb" aria-label="Breadcrumb">
+  <a class="link" href="{% url 'bank:accounts' %}"><svg class="icon icon-sm" aria-hidden="true"><use href="#i-arrow-left"></use></svg>All accounts</a>
+</nav>
+
+<section class="hero-grid" aria-label="Account summary" data-live-account-scope="{{ account.pk }}">
+  <div class="card hero-card">
+    <p class="eyebrow">Account details</p>
+    <h2 class="hero-title">{{ account.name }}</h2>
+    <p class="muted">Account <span class="account-number">{{ account.account_number }}</span> · opened <time datetime="{{ account.created_at|date:'c' }}">{{ account.created_at|date:"j M Y" }}</time></p>
+    {% include "bank/partials/account_actions.html" %}
+  </div>
+  <div class="card balance-card">
+    <div class="card-head">
+      <span class="icon-badge"><svg class="icon" aria-hidden="true"><use href="#i-wallet"></use></svg></span>
+      <span class="muted">Current balance</span>
+    </div>
+    <p class="balance-value" data-account-balance>{{ account.balance|money }}</p>
+    <p class="muted small">Read from PostgreSQL, refreshed after each live banking event</p>
+  </div>
+</section>
+
+<section class="card" aria-labelledby="info-title">
+  <h2 id="info-title" class="section-title">Account information</h2>
+  <dl class="detail-list detail-list-3">
+    <div><dt>Account holder</dt><dd>{{ account.name }}</dd></div>
+    <div><dt>Account number</dt><dd class="account-number">{{ account.account_number }}</dd></div>
+    <div><dt>Current balance</dt><dd data-live-text="account.balance_display">{{ account.balance|money }}</dd></div>
+    <div><dt>Opened</dt><dd>{{ account.created_at|date:"j M Y, H:i" }} UTC</dd></div>
+    <div><dt>Transactions</dt><dd data-live-text="account.transaction_count">{{ transaction_count }}</dd></div>
+    <div><dt>Balance rule</dt><dd>Never below 0.00 (database constraint)</dd></div>
+  </dl>
+</section>
+
+<section class="card" aria-labelledby="recent-title">
+  <div class="section-head">
+    <h2 id="recent-title">Recent transactions</h2>
+    <span class="section-head-actions">
+      <span class="muted small" data-live-latest{% if transaction_count <= recent|length %} hidden{% endif %}>Latest {{ recent|length }} of {{ transaction_count }}</span>
+      <a class="link" href="{% url 'bank:transactions' %}?account={{ account.pk }}">Full history <svg class="icon icon-sm" aria-hidden="true"><use href="#i-arrow-right"></use></svg></a>
+    </span>
+  </div>
+  <div data-live-recent="account">
+  {% if recent %}
+    <ul class="txn-list" data-live-recent-list>
+      {% for txn in recent %}
+        <li class="txn-row">
+          <span class="txn-icon is-{{ txn.direction }}" aria-hidden="true">
+            <svg class="icon"><use href="#i-{% if txn.type == 'DEPOSIT' %}deposit{% elif txn.type == 'WITHDRAWAL' %}withdraw{% else %}transfer{% endif %}"></use></svg>
+          </span>
+          <span class="txn-main">
+            <strong>{{ txn.type_label }}</strong>
+            <span class="muted small"><a class="link-plain" href="{% url 'bank:transaction_detail' txn.pk %}">{{ txn.reference }}</a> · <time datetime="{{ txn.created_at|date:'c' }}">{{ txn.created_at|date:"j M Y, H:i" }} UTC</time></span>
+          </span>
+          <span class="txn-amount is-{{ txn.direction }}">{% if txn.direction == "in" %}+{% else %}−{% endif %}{{ txn.amount|money }}
+            <span class="muted small">Balance {{ txn.balance_after|money }}</span>
+          </span>
+        </li>
+      {% endfor %}
+    </ul>
+  {% else %}
+    <div class="empty-state" data-live-recent-empty>
+      <svg class="icon icon-lg" aria-hidden="true"><use href="#i-inbox"></use></svg>
+      <h3>No transactions on this account yet</h3>
+      <p class="muted">Deposits, withdrawals and transfers for {{ account.account_number }} will appear here once they are committed.</p>
+    </div>
+  {% endif %}
+  </div>
+</section>
+{% endblock %}

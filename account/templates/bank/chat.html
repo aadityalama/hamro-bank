@@ -1,0 +1,83 @@
+{% extends "bank/base.html" %}
+{% load static %}
+{% block content %}
+<div class="chat-layout" data-chat-root
+     data-chat-ws-path="{{ chat_ws_path }}"
+     data-chat-history-url="{{ chat_history_url }}"
+     data-chat-username="{{ user.get_username }}"
+     data-chat-login-url="{% url 'bank:login' %}?next={{ request.path|urlencode }}">
+<section class="card chat-card" aria-labelledby="chat-room-title">
+
+  <header class="chat-header">
+    <span class="icon-badge is-primary" aria-hidden="true"><svg class="icon"><use href="#i-chat"></use></svg></span>
+    <div class="chat-header-text">
+      <h2 id="chat-room-title">General Room</h2>
+      <p class="muted small">One shared room for staff · messages are saved in PostgreSQL</p>
+    </div>
+    <div class="chat-header-actions">
+      <button class="chat-online-toggle" type="button" data-chat-online-toggle data-state="paused"
+              aria-controls="chat-members" aria-expanded="false">
+        <span class="presence-dot" aria-hidden="true"></span><span data-chat-online-toggle-label>Status paused</span>
+      </button>
+      <span class="ws-pill" data-chat-status data-state="connecting" role="status" aria-live="polite">
+        <span class="ws-dot" aria-hidden="true"></span><span data-chat-status-label>Connecting to chat…</span>
+      </span>
+      <button class="btn btn-ghost btn-sm" type="button" data-chat-reconnect hidden>Reconnect</button>
+    </div>
+  </header>
+
+  <div class="chat-notice" data-chat-notice role="alert" hidden></div>
+
+  <div class="chat-body">
+    <div class="chat-scroll" data-chat-scroll tabindex="0" role="log" aria-label="Conversation in General Room" aria-live="polite" aria-relevant="additions">
+      <div class="chat-older">
+        <button class="btn btn-secondary btn-sm" type="button" data-chat-older hidden>Load older messages</button>
+        <p class="muted small" data-chat-beginning hidden>Beginning of the conversation</p>
+      </div>
+      <div class="chat-state" data-chat-state>
+        <div class="empty-state compact">
+          <span class="chat-spinner" aria-hidden="true"></span>
+          <p class="muted">Loading messages…</p>
+        </div>
+      </div>
+      <ol class="chat-list" data-chat-list aria-label="Messages"></ol>
+    </div>
+    <button class="chat-jump" type="button" data-chat-jump hidden>
+      <svg class="icon icon-sm" aria-hidden="true"><use href="#i-arrow-down"></use></svg>
+      <span data-chat-jump-label>New messages</span>
+    </button>
+  </div>
+
+  <form class="chat-composer" data-chat-form novalidate>
+    <label class="sr-only" for="chat-input">Message to General Room</label>
+    <div class="chat-input-row">
+      <textarea id="chat-input" class="chat-input" data-chat-input rows="1" placeholder="Write a message…"
+                autocomplete="off" aria-describedby="chat-help chat-counter chat-composer-status"></textarea>
+      <button class="btn btn-primary chat-send" type="submit" data-chat-send disabled>
+        <svg class="icon" aria-hidden="true"><use href="#i-send"></use></svg><span>Send</span>
+      </button>
+    </div>
+    <div class="chat-composer-foot">
+      <div class="chat-foot-left">
+        <p class="chat-typing" data-chat-typing aria-live="polite" hidden></p>
+        <p id="chat-composer-status" class="chat-composer-status" data-chat-composer-status role="status" aria-live="polite"></p>
+      </div>
+      <p class="muted small chat-help"><span id="chat-help">Enter to send · Shift+Enter for a new line</span>
+        <span class="chat-counter" id="chat-counter" data-chat-counter>0 / 1000</span></p>
+    </div>
+  </form>
+  <noscript><p class="note small">Staff Chat needs JavaScript enabled.</p></noscript>
+</section>
+
+<aside class="card chat-members" id="chat-members" data-chat-members aria-labelledby="chat-members-title">
+  <header class="chat-members-head">
+    <h2 id="chat-members-title" class="h3">Staff members</h2>
+    <span class="chat-online-count" data-chat-online-count>—</span>
+  </header>
+  <p class="muted small chat-members-note" data-chat-members-note>Online status appears when the live chat is connected.</p>
+  <ul class="chat-members-list" data-chat-members-list aria-label="Staff members and online status"></ul>
+  <p class="muted small chat-members-foot">Online = has Staff Chat open in at least one tab.</p>
+</aside>
+</div>
+{% endblock %}
+{% block scripts %}<script src="{% static 'bank/js/chat.js' %}" defer></script>{% endblock %}

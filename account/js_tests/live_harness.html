@@ -1,0 +1,521 @@
+<!DOCTYPE html>
+<!--
+  Step 14E: live.js (session feed, bell, toasts, authoritative refresh) together with app.js (the one
+  banking socket), banking.js (form previews) and a stub sound API. Fake WebSocket + fake fetch.
+  Run by account.tests.LiveClientHarnessTests in headless Chrome; results go into <pre id="results">.
+-->
+<html lang="en">
+<head><meta charset="utf-8"><title>Live notifications harness</title></head>
+<body data-ws-path="/ws/notifications/" data-live-url="/api/dashboard/live/" data-live-owner="7"
+      data-live-txn-url="/dashboard/transactions/0/">
+<span data-ws-status data-state="connecting"><span data-ws-label>Connecting…</span></span>
+
+<div data-bell-root>
+  <button type="button" data-bell-toggle aria-controls="bell-panel" aria-expanded="false">Bell
+    <span data-bell-badge hidden>0</span></button>
+  <div id="bell-panel" data-bell-panel hidden>
+    <span data-bell-summary></span>
+    <ul data-bell-list></ul><div data-bell-empty></div>
+    <button type="button" data-bell-mark-all disabled>Mark all</button>
+    <a href="#all" id="bell-view-all">View all</a>
+  </div>
+</div>
+<button type="button" id="outside">Outside</button>
+
+<section data-live-status data-state="connecting"><p data-live-status-text></p>
+  <button type="button" data-ws-retry hidden>Reconnect now</button></section>
+<p data-live-count="total">0</p><p data-live-count="deposit">0</p><p data-live-count="withdrawal">0</p>
+<p data-live-count="transfer">0</p><p data-live-count="unread">0</p>
+<h2 id="feed-title">Feed</h2>
+<button type="button" data-feed-mark-all disabled>Mark all</button>
+<button type="button" data-feed-clear disabled>Clear</button>
+<button type="button" data-feed-filter="all" aria-pressed="true">All <span data-filter-count="all"></span></button>
+<button type="button" data-feed-filter="deposit" aria-pressed="false">Deposit <span data-filter-count="deposit"></span></button>
+<button type="button" data-feed-filter="withdrawal" aria-pressed="false">Withdrawal <span data-filter-count="withdrawal"></span></button>
+<button type="button" data-feed-filter="transfer" aria-pressed="false">Transfer <span data-filter-count="transfer"></span></button>
+<ol data-feed-list></ol>
+<div data-feed-empty></div>
+<div data-feed-filtered-empty hidden><span data-feed-filter-name></span></div>
+<dialog data-clear-dialog><form method="dialog"><strong data-clear-count>0</strong>
+  <button value="cancel" data-clear-cancel>Cancel</button><button value="clear" data-clear-confirm>Clear</button></form></dialog>
+
+<p data-summary="total-balance">1,500.00</p>
+<p data-live-text="summary.account_count" data-live-unit="account" data-live-prefix="Across ">Across 2 accounts</p>
+<p data-live-text="summary.deposits.amount">0.00</p>
+<p data-live-text="summary.deposits.count" data-live-unit="deposit">0 deposits</p>
+<p data-live-text="summary.transfers.count" data-live-unit="transfer" data-live-suffix=" · each counted once">0 transfers · each counted once</p>
+<div data-live-recent="overview"><div data-live-recent-empty>No transactions yet</div></div>
+<ul data-live-list></ul><p data-live-empty>empty</p>
+<ul><li data-live-account-card="1"><strong data-live-field="balance_display">1,000.00</strong><span data-live-field="transaction_count">0</span></li></ul>
+
+<form data-op-form data-op="withdrawal" action="javascript:void(0)">
+  <input type="hidden" name="token" value="signed-token-abc">
+  <select name="account" id="id_account" data-account-select><option value="1" selected>A</option><option value="2">B</option></select>
+  <div data-account-panel="account"><div data-panel-body><strong data-panel-name></strong><strong data-panel-number></strong><strong data-panel-balance></strong></div><p data-panel-empty hidden></p></div>
+  <input name="amount" id="id_amount" data-amount value="">
+  <dl><dd data-sum="amount"></dd><dd data-sum="account"></dd><dd data-sum="current"></dd><dd data-sum="after"></dd></dl>
+  <p data-sum-warning hidden></p>
+</form>
+<script type="application/json" id="op-accounts">[{"id": 1, "number": "ACC-H1", "name": "Harness A", "balance": "1000.00"}, {"id": 2, "number": "ACC-H2", "name": "Harness B", "balance": "500.00"}]</script>
+
+<input id="history-search" value="">
+<section data-live-region="history-results"><table><tbody><tr class="history-row"><td class="cell-ref">TXN-000001</td></tr></tbody></table>
+  <a href="?type=DEPOSIT&amp;page=1" id="page-link">1</a></section>
+
+<div data-toast-region></div>
+<form data-logout-form id="logout" action="javascript:void(0)"></form>
+<pre id="results">pending</pre>
+
+<script>
+"use strict";
+sessionStorage.clear();
+history.replaceState(null, "", "?type=DEPOSIT&page=2");
+
+class FakeSocket {
+  constructor(url) { this.url = url; this.readyState = 0; this.sent = []; this.listeners = {}; this.closedByClient = null; FakeSocket.all.push(this); }
+  addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); }
+  emit(type, event) { (this.listeners[type] || []).forEach((fn) => fn(event)); }
+  open() { this.readyState = 1; this.emit("open", {}); }
+  push(obj) { this.emit("message", { data: typeof obj === "string" ? obj : JSON.stringify(obj) }); }
+  send(d) { this.sent.push(JSON.parse(d)); }
+  close(code) { if (this.readyState === 3) return; this.closedByClient = code; this.readyState = 3; this.emit("close", { code: code || 1005 }); }
+  drop(code) { this.readyState = 3; this.emit("close", { code }); }
+}
+FakeSocket.OPEN = 1; FakeSocket.all = [];
+window.WebSocket = FakeSocket;
+
+const soundCalls = [];
+window.BankSounds = { instance: {
+  notify(kind, id) { soundCalls.push([kind, id]); return Promise.resolve(true); },
+  prefs: () => ({ enabled: true, volume: 0.6, chat: false, banking: true }),
+  onChange() { return () => {}; },
+} };
+
+/* ----- fake fetch: auto-answers with the current snapshot / history html, or waits for the test ----- */
+const fetchCalls = [];
+let autoRespond = true;
+let snapshot = null;
+let historyRows = ["TXN-000001"];
+function makeSnapshot(latest, total, extra) {
+  return Object.assign({
+    generated_at: `2026-12-20T10:00:${String(latest % 60).padStart(2, "0")}+00:00`, latest_transaction_id: latest,
+    summary: { account_count: 2, total_balance: total, transaction_records: latest,
+               deposits: { count: 6, amount: "7,000.00" }, withdrawals: { count: 1, amount: "10.00" }, transfers: { count: 3, amount: "300.00" } },
+    accounts: [{ id: 1, balance: "1234.56", balance_display: "1,234.56", transaction_count: 9 },
+               { id: 2, balance: "500.00", balance_display: "500.00", transaction_count: 4 }],
+    recent: [
+      { pk: latest, reference: `TXN-${String(latest).padStart(6, "0")}`, url: `/dashboard/transactions/${latest}/`, account_number: "ACC-H1",
+        type: "DEPOSIT", type_label: "Deposit", direction: "in", amount: "1,000.00", balance_after: "1,234.56",
+        created_at: "2026-12-20T10:00:00+00:00", created_label: "20 Dec 2026, 10:00 UTC" },
+      { pk: latest - 1, reference: `TXN-${String(latest - 1).padStart(6, "0")}`, url: `/dashboard/transactions/${latest - 1}/`, account_number: "ACC-H2",
+        type: "TRANSFER_OUT", type_label: "Transfer out", direction: "out", amount: "5.00", balance_after: "500.00",
+        created_at: "2026-12-20T09:59:00+00:00", created_label: "20 Dec 2026, 09:59 UTC" },
+    ],
+  }, extra || {});
+}
+snapshot = makeSnapshot(5, "1,734.56");
+function jsonResponse(data, status) {
+  status = status || 200;
+  return { ok: status < 400, status, redirected: false, url: "", json: async () => data, text: async () => JSON.stringify(data) };
+}
+function historyHtml() {
+  const rows = historyRows.map((r) => `<tr class="history-row"><td class="cell-ref">${r}</td></tr>`).join("");
+  return `<html><body><section data-live-region="history-results"><table><tbody>${rows}</tbody></table>` +
+         `<a href="?type=DEPOSIT&amp;page=1" id="page-link">1</a><script>window.__regionScriptRan = true<\/script></section></body></html>`;
+}
+function defaultResponse(call) {
+  if (call.url.startsWith("/api/dashboard/live/")) return jsonResponse(snapshot);
+  return { ok: true, status: 200, redirected: false, url: call.url, text: async () => historyHtml() };
+}
+window.fetch = (url, init) => new Promise((resolve) => {
+  const call = { url: String(url), init, accept: init && init.headers && init.headers.Accept, respond: resolve };
+  fetchCalls.push(call);
+  if (autoRespond) setTimeout(() => resolve(defaultResponse(call)), 5);
+});
+</script>
+<script src="../static/bank/js/live.js"></script>
+<script src="../static/bank/js/app.js"></script>
+<script src="../static/bank/js/banking.js"></script>
+<script>
+"use strict";
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const $ = (s) => document.querySelector(s);
+const $$ = (s) => [...document.querySelectorAll(s)];
+const live = () => window.BankLive.instance;
+const bank = () => FakeSocket.all.filter((s) => s.url.endsWith("/ws/notifications/")).pop();
+const jsonCalls = () => fetchCalls.filter((c) => c.url.startsWith("/api/dashboard/live/"));
+const htmlCalls = () => fetchCalls.filter((c) => !c.url.startsWith("/api/dashboard/live/"));
+const tests = {};
+function test(name, fn) { tests[name] = fn; }
+function check(c, m) { if (!c) throw new Error(m); }
+function eq(a, e, m) { const x = JSON.stringify(a), y = JSON.stringify(e); if (x !== y) throw new Error(`${m}: expected ${y}, got ${x}`); }
+
+let serial = 100;
+function ev(kind, overrides) {
+  serial += 1;
+  const base = { event_id: `evt-${serial}-0000-4000-8000-000000000000`, type: `banking.${kind}.success`, operation: kind.toUpperCase(),
+                 amount: "1234.50", success: true, reference: `TXN-${String(serial).padStart(6, "0")}`, timestamp: "2026-12-20T10:15:30.123456+00:00",
+                 message: "ignored by the client" };
+  if (kind === "transfer") Object.assign(base, { related_reference: `TXN-${String(serial + 5000).padStart(6, "0")}`, from_account: "****C001", to_account: "****C002" });
+  else base.account = "****C001";
+  return Object.assign(base, overrides || {});
+}
+const counts = () => live().store.counts();
+
+test("one banking socket per page; no data is fetched before it connects", async () => {
+  eq(FakeSocket.all.filter((s) => s.url.endsWith("/ws/notifications/")).length, 1, "banking sockets");
+  await sleep(400);
+  eq(fetchCalls.length, 0, "no fetch on page load");
+  eq($("[data-feed-list]").children.length, 0, "no fabricated notifications");
+  check(!$("[data-feed-empty]").hidden, "empty state visible");
+});
+
+test("connecting re-reads authoritative data once, with no toast, sound or notification", async () => {
+  bank().open(); bank().push({ type: "connection.established" });
+  await sleep(400);
+  eq(jsonCalls().length, 1, "json refresh");
+  eq(htmlCalls().length, 1, "history region refresh");
+  eq(jsonCalls()[0].init.credentials, "same-origin", "same-origin credentials");
+  eq(jsonCalls()[0].init.cache, "no-store", "not cached");
+  check(!("method" in jsonCalls()[0].init) || jsonCalls()[0].init.method === "GET", "GET only");
+  eq(soundCalls.length, 0, "no sound for catch-up");
+  eq($$(".toast").length, 0, "no toast for catch-up");
+  eq(counts().total, 0, "no notification for catch-up");
+  eq($("[data-live-status]").dataset.state, "connected", "status card");
+});
+
+test("snapshot REPLACES dashboard figures (event amounts are never added)", async () => {
+  eq($('[data-summary="total-balance"]').textContent, "1,734.56", "total balance from the snapshot");
+  eq($('[data-live-text="summary.account_count"]').textContent, "Across 2 accounts", "prefix + plural");
+  eq($('[data-live-text="summary.deposits.count"]').textContent, "6 deposits", "plural");
+  eq($('[data-live-text="summary.transfers.count"]').textContent, "3 transfers · each counted once", "suffix");
+  eq($('[data-live-text="summary.deposits.amount"]').textContent, "7,000.00", "amount");
+  eq($('[data-live-account-card="1"] [data-live-field="balance_display"]').textContent, "1,234.56", "card balance");
+  eq($('[data-live-account-card="1"] [data-live-field="transaction_count"]').textContent, "9", "card count");
+  eq($$("[data-live-recent] .txn-row").map((r) => r.querySelector(".txn-main .small").textContent.split(" · ")[0]), ["TXN-000005", "TXN-000004"], "recent rows");
+  check(!$("[data-live-recent] [data-live-recent-empty]"), "empty state replaced by the list");
+});
+
+test("form preview balance follows the snapshot; input, selection, token and focus are kept", async () => {
+  const amount = $("#id_amount");
+  amount.focus(); amount.value = "34.56"; amount.dispatchEvent(new Event("input"));
+  const tokenBefore = $("[name=token]").value;
+  snapshot = makeSnapshot(6, "1,800.00", { accounts: [{ id: 1, balance: "1300.00", balance_display: "1,300.00", transaction_count: 10 }, { id: 2, balance: "500.00", balance_display: "500.00", transaction_count: 4 }] });
+  live().refresh(); await sleep(400);
+  eq($("[data-panel-balance]").textContent, "1,300.00", "panel balance");
+  eq($('[data-sum="after"]').textContent, "1,265.44", "summary recalculated from the fresh balance");
+  eq(amount.value, "34.56", "typed amount kept");
+  eq($("#id_account").value, "1", "selection kept");
+  eq($("[name=token]").value, tokenBefore, "signed token kept");
+  check(document.activeElement === amount, "focus kept");
+  eq($('[data-summary="total-balance"]').textContent, "1,800.00", "overview figure replaced again");
+});
+
+test("history region is re-fetched from the same URL (filters + page kept), focus and outside input kept", async () => {
+  const search = $("#history-search");
+  search.focus(); search.value = "still typing";
+  historyRows = ["TXN-000009", "TXN-000008"];
+  const before = htmlCalls().length;
+  live().refresh(); await sleep(400);
+  eq(htmlCalls().length, before + 1, "one html fetch");
+  check(htmlCalls().pop().url.endsWith("?type=DEPOSIT&page=2"), "same path and query");
+  eq($$(".history-row .cell-ref").map((c) => c.textContent), ["TXN-000009", "TXN-000008"], "rows replaced, no duplicates");
+  eq(search.value, "still typing", "outside input untouched");
+  check(document.activeElement === search, "focus untouched");
+  check(!window.__regionScriptRan, "scripts in fetched HTML never run");
+  $("#page-link").focus();
+  live().refresh(); await sleep(400);
+  check(document.activeElement && document.activeElement.id === "page-link", "focus restored inside the swapped region");
+});
+
+test("deposit event: toast, bell, feed, counters and exactly one sound", async () => {
+  const event = ev("deposit");
+  bank().push(event);
+  await sleep(50);
+  const toast = $(".toast");
+  check(toast, "toast shown");
+  const text = toast.textContent;
+  for (const part of ["Deposit successful", "1,234.50", "Account ****C001", event.reference, "10:15:30 UTC"]) check(text.includes(part), `toast has ${part}: ${text}`);
+  check(!text.includes("ignored by the client"), "server message text not used");
+  check(toast.querySelector("button[aria-label]"), "dismiss button");
+  eq($("[data-bell-badge]").textContent, "1", "badge");
+  check(!$("[data-bell-badge]").hidden, "badge visible");
+  eq($("[data-bell-toggle]").getAttribute("aria-label"), "Notifications, 1 unread", "bell label");
+  eq($$("[data-feed-list] .notif-item").length, 1, "feed item");
+  eq([$('[data-live-count="total"]').textContent, $('[data-live-count="deposit"]').textContent, $('[data-live-count="unread"]').textContent], ["1", "1", "1"], "counters");
+  eq(soundCalls, [["deposit", event.event_id]], "one sound");
+  check($(".notif-item a").getAttribute("href") === `/dashboard/transactions/${parseInt(event.reference.slice(4), 10)}/`, "reference links to the transaction");
+  eq($$("[data-live-list] .live-item").length, 1, "overview live card");
+  check($("[data-live-empty]").hidden, "overview empty text hidden");
+});
+
+test("duplicates are ignored: same event_id, or same reference with a new event_id", async () => {
+  const event = ev("withdrawal");
+  bank().push(event);
+  await sleep(20);
+  const snapshotCounts = counts(), sounds = soundCalls.length, toasts = $$(".toast").length;
+  bank().push(event);
+  bank().push({ ...event, event_id: "another-0000-4000-8000-000000000000" });
+  await sleep(50);
+  eq(counts(), snapshotCounts, "counters unchanged");
+  eq(soundCalls.length, sounds, "no extra sound");
+  eq($$(".toast").length, toasts, "no extra toast");
+});
+
+test("malformed, failed or unsafe events are ignored (no toast, counter, sound or refresh)", async () => {
+  await sleep(400);
+  const before = { counts: counts(), sounds: soundCalls.length, toasts: $$(".toast").length, fetches: fetchCalls.length };
+  const bad = [
+    ev("deposit", { success: false }), ev("deposit", { type: "banking.deposit.failed" }), ev("deposit", { reference: undefined }),
+    ev("deposit", { reference: '<img src=x onerror="window.__xss=1">' }), ev("deposit", { amount: "1e3" }), ev("deposit", { amount: "-5.00" }),
+    ev("deposit", { amount: "0.00" }), ev("deposit", { amount: 12 }), ev("deposit", { account: "ACC001" }), ev("deposit", { account: "<b>x</b>" }),
+    ev("transfer", { to_account: undefined }), ev("deposit", { operation: "WITHDRAWAL" }), ev("deposit", { event_id: "x" }),
+    ev("deposit", { timestamp: "not a date" }), ev("transfer", { related_reference: "TXN-1" }), [1, 2], null, "text", 42,
+    { type: "lab.test_event", message: "<img src=x onerror=alert(1)>" }, { type: "error", message: "nope" },
+  ];
+  bad.forEach((b) => bank().push(b));
+  bank().emit("message", { data: "{not json" });
+  await sleep(400);
+  eq(counts(), before.counts, "counters unchanged");
+  eq(soundCalls.length, before.sounds, "no sounds");
+  eq($$(".toast").length, before.toasts, "no toasts");
+  eq(fetchCalls.length, before.fetches, "no refresh");
+  check(!window.__xss && !document.querySelector("img"), "nothing injected");
+});
+
+test("transfer: one notification, counted once, masked sender and receiver", async () => {
+  const before = counts();
+  const event = ev("transfer", { amount: "300" });
+  bank().push(event);
+  await sleep(50);
+  eq(counts().transfer, before.transfer + 1, "one transfer");
+  eq(counts().total, before.total + 1, "one event");
+  const toast = $(".toast.is-transfer");
+  check(toast && toast.textContent.includes("From ****C001 to ****C002") && toast.textContent.includes("300.00"), toast && toast.textContent);
+  check($(".notif-item.is-transfer").textContent.includes(event.related_reference), "receiver reference shown");
+});
+
+test("rapid events share one refresh; events during a refresh queue exactly one more", async () => {
+  await sleep(400);
+  let start = jsonCalls().length;
+  for (let i = 0; i < 5; i++) bank().push(ev("deposit"));
+  await sleep(500);
+  eq(jsonCalls().length - start, 1, "five rapid events -> one refresh");
+
+  autoRespond = false;
+  start = jsonCalls().length;
+  const startHtml = htmlCalls().length;
+  bank().push(ev("deposit"));
+  await sleep(350);
+  eq(jsonCalls().length - start, 1, "refresh in flight");
+  bank().push(ev("withdrawal")); bank().push(ev("transfer"));
+  await sleep(350);
+  eq(jsonCalls().length - start, 1, "no parallel request while one is in flight");
+  jsonCalls().slice(start).forEach((c) => c.respond(defaultResponse(c)));
+  htmlCalls().slice(startHtml).forEach((c) => c.respond(defaultResponse(c)));
+  await sleep(350);
+  eq(jsonCalls().length - start, 2, "exactly one queued refresh after it");
+  jsonCalls().slice(start + 1).forEach((c) => c.respond(defaultResponse(c)));
+  htmlCalls().slice(startHtml + 1).forEach((c) => c.respond(defaultResponse(c)));
+  autoRespond = true;
+  await sleep(300);
+});
+
+test("an older snapshot never overwrites newer data", async () => {
+  snapshot = makeSnapshot(20, "9,999.00");
+  live().refresh(); await sleep(400);
+  eq($('[data-summary="total-balance"]').textContent, "9,999.00", "newer applied");
+  const discarded = live().debug.sync().discarded;
+  snapshot = makeSnapshot(19, "1.00");   // e.g. served by a slower path: older than what is shown
+  live().refresh(); await sleep(400);
+  eq($('[data-summary="total-balance"]').textContent, "9,999.00", "stale snapshot ignored");
+  eq(live().debug.sync().discarded, discarded + 1, "counted as discarded");
+  snapshot = makeSnapshot(21, "10,000.00");
+});
+
+test("mark as read, mark all as read and the unread counter", async () => {
+  const unread = counts().unread;
+  check(unread > 1, "several unread");
+  const first = $(".notif-item.is-unread");
+  first.querySelector(".notif-read").click();
+  eq(counts().unread, unread - 1, "one fewer unread");
+  check(document.activeElement && document.activeElement.dataset.eventId === first.dataset.eventId, "focus moves to the item");
+  check(!document.activeElement.querySelector(".notif-read"), "button gone for a read item");
+  eq($('[data-live-count="unread"]').textContent, String(unread - 1), "counter text");
+  $("[data-bell-mark-all]").click();
+  eq(counts().unread, 0, "all read");
+  check($("[data-bell-badge]").hidden, "badge hidden");
+  check($("[data-feed-mark-all]").disabled && $("[data-bell-mark-all]").disabled, "buttons disabled");
+  eq($("[data-bell-toggle]").getAttribute("aria-label"), "Notifications, none unread", "bell label");
+});
+
+test("type filters", async () => {
+  $('[data-feed-filter="withdrawal"]').click();
+  check($$(".notif-item").length > 0 && $$(".notif-item").every((li) => li.classList.contains("is-withdrawal")), "withdrawals only");
+  eq($('[data-feed-filter="withdrawal"]').getAttribute("aria-pressed"), "true", "pressed");
+  eq($('[data-feed-filter="all"]').getAttribute("aria-pressed"), "false", "all not pressed");
+  eq($('[data-filter-count="all"]').textContent, String(live().store.items().length), "all count");
+  $('[data-feed-filter="all"]').click();
+  eq($$(".notif-item").length, live().store.items().length, "all again");
+});
+
+test("the bell: badge, previews, Escape, outside click and focus leaving close it", async () => {
+  for (let i = 0; i < 11; i++) bank().push(ev("deposit"));
+  await sleep(50);
+  eq($("[data-bell-badge]").textContent, "9+", "badge caps at 9+");
+  const toggle = $("[data-bell-toggle]"), panel = $("[data-bell-panel]");
+  toggle.focus(); toggle.click();
+  check(!panel.hidden && toggle.getAttribute("aria-expanded") === "true", "opens");
+  eq($$(".bell-item").length, 5, "five previews");
+  check($$(".bell-item")[0].textContent.includes("(unread)"), "unread state for screen readers");
+  document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  check(panel.hidden && toggle.getAttribute("aria-expanded") === "false", "Escape closes");
+  check(document.activeElement === toggle, "focus returns to the bell");
+  toggle.click();
+  $("#outside").click();
+  check(panel.hidden, "outside click closes");
+  toggle.click();
+  $("#bell-view-all").focus();
+  $("#outside").focus();
+  check(panel.hidden, "focus leaving the bell closes it");
+  const link = (toggle.click(), $(".bell-link"));
+  const id = link.dataset.eventId;
+  link.addEventListener("click", (e) => e.preventDefault(), { once: true });
+  link.click();
+  check(live().store.items().find((i) => i.event_id === id).read, "opening a preview marks it read");
+  toggle.click();
+});
+
+test("toasts: at most three, dismiss button, auto-dismiss after the timeout", async () => {
+  check($$(".toast").length <= 3, "never more than three");
+  const first = $(".toast");
+  first.querySelector(".toast-close").click();
+  check(!first.isConnected, "dismissed");
+  await sleep(7600);
+  eq($$(".toast").length, 0, "auto-dismissed");
+});
+
+test("bounded, session-scoped storage without sensitive fields", async () => {
+  for (let i = 0; i < 60; i++) bank().push(ev(i % 2 ? "deposit" : "transfer"));
+  await sleep(50);
+  eq(live().store.items().length, window.BankLive.MAX_ITEMS, "feed bounded");
+  const raw = sessionStorage.getItem(window.BankLive.STORE_KEY);
+  const stored = JSON.parse(raw);
+  eq(stored.items.length, window.BankLive.MAX_ITEMS, "stored items bounded");
+  check(stored.seen.length <= window.BankLive.MAX_SEEN, "seen ids bounded");
+  eq(stored.owner, "7", "owner recorded");
+  for (const word of ["balance", "name", "token", "session", "ACC-H", "idempotency", "message"]) check(!raw.includes(word), `no ${word} in storage`);
+  check(Object.keys(localStorage).every((k) => !k.startsWith("bankLab.live")), "nothing in localStorage");
+  check(counts().total > window.BankLive.MAX_ITEMS, "received counter keeps counting");
+  await sleep(7600);
+});
+
+test("stored feed: another user's feed is never shown; tampered items are dropped", async () => {
+  const mem = new Map();
+  const storage = { getItem: (k) => (mem.has(k) ? mem.get(k) : null), setItem: (k, v) => mem.set(k, String(v)), removeItem: (k) => mem.delete(k) };
+  const good = { ...window.BankLive.sanitize(ev("deposit")), read: false };
+  const tampered = { ...good, event_id: "bad-0000-4000-8000-000000000000", reference: "<script>" };
+  mem.set(window.BankLive.STORE_KEY, JSON.stringify({ owner: "7", items: [good, tampered], seen: [], counts: { total: 2, deposit: 2, withdrawal: 0, transfer: 0 } }));
+  function instanceFor(owner) {
+    const doc = document.implementation.createHTMLDocument("x");
+    doc.body.dataset.liveOwner = owner;
+    doc.body.dataset.liveUrl = "/api/dashboard/live/";
+    return window.BankLive.create({ doc, storage, fetch: () => Promise.reject(new Error("no network here")) });
+  }
+  eq(instanceFor("7").store.items().map((i) => i.reference), [good.reference], "same user: valid item restored, tampered one dropped");
+  eq(instanceFor("8").store.items().length, 0, "different user: nothing shown");
+});
+
+test("clear feed asks for confirmation; cancelled keeps it, confirmed empties feed and counters", async () => {
+  const dialog = $("[data-clear-dialog]");
+  const count = live().store.items().length;
+  $("[data-feed-clear]").click();
+  check(dialog.open, "confirmation dialog");
+  eq(dialog.querySelector("[data-clear-count]").textContent, String(count), "count in the dialog");
+  $("[data-clear-cancel]").click(); await sleep(20);
+  check(!dialog.open, "cancel closes the dialog");
+  eq(live().store.items().length, count, "cancel keeps the feed");
+  $("[data-feed-clear]").click();
+  check(dialog.open, "asks again");
+  $("[data-clear-confirm]").click();
+  check(!dialog.open, "confirm closes the dialog");
+  eq(live().store.items().length, 0, "feed cleared");
+  eq(counts(), { total: 0, deposit: 0, withdrawal: 0, transfer: 0, unread: 0 }, "counters reset");
+  check(!$("[data-feed-empty]").hidden, "empty state again");
+  check(document.activeElement === $("#feed-title"), "focus moves to the feed heading");
+  const old = window.BankLive.sanitize(ev("deposit"));
+  live().store.add(old); live().store.clear();
+  bank().push({ ...ev("deposit"), event_id: old.event_id, reference: old.reference });
+  await sleep(20);
+  eq(live().store.items().length, 0, "a cleared event does not come back");
+});
+
+test("reconnect: status shows reconnecting, then data is re-read with no sound and no replay", async () => {
+  await sleep(400);
+  const sounds = soundCalls.length, toasts = $$(".toast").length, start = jsonCalls().length, total = counts().total;
+  bank().drop(1006);
+  eq($("[data-live-status]").dataset.state, "reconnecting", "reconnecting state");
+  await sleep(1300);
+  const again = bank();
+  check(again.readyState === 0, "a new socket after the backoff");
+  again.open(); again.push({ type: "connection.established" });
+  await sleep(400);
+  eq(jsonCalls().length - start, 1, "one catch-up refresh");
+  eq(soundCalls.length, sounds, "no sound");
+  eq($$(".toast").length, toasts, "no toast");
+  eq(counts().total, total, "nothing replayed into the feed");
+  eq($("[data-live-status]").dataset.state, "connected", "connected again");
+});
+
+test("bounded reconnects: after the last retry it stops and offers Reconnect now", async () => {
+  const before = FakeSocket.all.length;
+  bank().drop(1006);                      // working connection dropped: backoff restarts
+  for (let i = 0; i < 6; i++) { await sleep([1, 2, 4, 8, 16, 30][i] * 1000 + 100); bank().drop(1006); }
+  await sleep(500);
+  eq(FakeSocket.all.length - before, 6, "exactly six automatic retries");
+  eq($("[data-live-status]").dataset.state, "disconnected", "disconnected state");
+  check(!$("[data-ws-retry]").hidden, "Reconnect now offered");
+  $("[data-ws-retry]").click();
+  check($("[data-ws-retry]").hidden, "hidden while connecting");
+  bank().open(); bank().push({ type: "connection.established" });
+  await sleep(400);
+  eq($("[data-live-status]").dataset.state, "connected", "manual reconnect works");
+});
+
+test("an expired session during a refresh stops syncing and forgets the feed", async () => {
+  bank().push(ev("deposit"));
+  await sleep(20);
+  check(sessionStorage.getItem(window.BankLive.STORE_KEY), "feed stored");
+  autoRespond = false;
+  const start = jsonCalls().length;
+  live().refresh(); await sleep(350);
+  const call = jsonCalls()[start];
+  call.respond(jsonResponse({ error: "Authentication required." }, 401));
+  htmlCalls().filter((c) => c.respond).forEach((c) => c.respond(defaultResponse(c)));
+  await sleep(100);
+  eq(sessionStorage.getItem(window.BankLive.STORE_KEY), null, "feed removed");
+  eq($("[data-live-status]").dataset.state, "ended", "session ended state");
+  live().refresh(); await sleep(400);
+  eq(jsonCalls().length, start + 1, "no more refreshes");
+  autoRespond = true;
+});
+
+test("revoked session (4003): no reconnect loop", async () => {
+  const before = FakeSocket.all.length;
+  bank().drop(4003);
+  await sleep(2500);
+  eq(FakeSocket.all.length, before, "no reconnect after 4003");
+  eq($("[data-live-status]").dataset.state, "ended", "ended state kept");
+});
+
+(async () => {
+  const results = [];
+  for (const [name, fn] of Object.entries(tests)) {
+    try { await fn(); results.push({ name, ok: true }); }
+    catch (error) { results.push({ name, ok: false, error: String(error && error.stack || error) }); }
+  }
+  document.getElementById("results").textContent = "RESULTS:" + JSON.stringify(results);
+})();
+</script>
+</body>
+</html>

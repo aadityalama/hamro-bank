@@ -1,0 +1,159 @@
+{% load static %}<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0B1120">
+  <title>{{ page_title }} · Banking Concurrency Lab</title>
+  <link rel="stylesheet" href="{% static 'bank/css/app.css' %}">
+</head>
+<body data-ws-path="{{ ws_path }}"{% if nav != "chat" %} data-chat-notify-path="/ws/chat/?mode=notify"{% endif %}{% if ws_path %}
+      data-live-url="{% url 'bank:live_snapshot' %}" data-live-owner="{{ user.pk }}" data-live-txn-url="{% url 'bank:transaction_detail' 0 %}"{% endif %}>
+  {% include "bank/partials/icons.html" %}
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <div class="app">
+    <aside class="sidebar" id="sidebar" aria-label="Main navigation">
+      <div class="brand">
+        <span class="brand-mark"><svg class="icon" aria-hidden="true"><use href="#i-logo"></use></svg></span>
+        <span class="brand-text">
+          <strong>HAMRO BANK</strong>
+          <small>Smart Banking Solutions</small>
+        </span>
+        <button class="icon-button sidebar-close" type="button" data-nav-close aria-label="Close menu">
+          <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+
+      <nav class="nav">
+        <p class="nav-heading">Banking</p>
+        {% url 'bank:overview' as u %}{% include "bank/partials/nav_link.html" with key="overview" href=u icon="overview" label="Overview" %}
+        {% url 'bank:accounts' as u %}{% include "bank/partials/nav_link.html" with key="accounts" href=u icon="accounts" label="Accounts" %}
+        {% url 'bank:deposit' as u %}{% include "bank/partials/nav_link.html" with key="deposit" href=u icon="deposit" label="Deposit" %}
+        {% url 'bank:withdrawal' as u %}{% include "bank/partials/nav_link.html" with key="withdrawal" href=u icon="withdraw" label="Withdrawal" %}
+        {% url 'bank:transfer' as u %}{% include "bank/partials/nav_link.html" with key="transfer" href=u icon="transfer" label="Transfer" %}
+        {% url 'bank:transactions' as u %}{% include "bank/partials/nav_link.html" with key="transactions" href=u icon="history" label="Transaction History" %}
+
+        <p class="nav-heading">Real-time &amp; learning</p>
+        {% url 'bank:notifications' as u %}{% include "bank/partials/nav_link.html" with key="notifications" href=u icon="bell" label="Live Notifications" %}
+        {% url 'bank:chat' as u %}{% include "bank/partials/nav_link.html" with key="chat" href=u icon="chat" label="Staff Chat" %}
+        {% url 'bank:labs' as u %}{% include "bank/partials/nav_link.html" with key="labs" href=u icon="labs" label="Practical Labs" %}
+
+        <p class="nav-heading">Account</p>
+        {% url 'bank:profile' as u %}{% include "bank/partials/nav_link.html" with key="profile" href=u icon="profile" label="Profile" %}
+        {% url 'admin:index' as u %}{% include "bank/partials/nav_link.html" with key="admin" href=u icon="admin" label="Django Admin" %}
+        <form class="logout-form" method="post" action="{% url 'bank:logout' %}" data-logout-form>
+          {% csrf_token %}
+          <button class="nav-link nav-button" type="submit" title="Logout">
+            <svg class="icon" aria-hidden="true"><use href="#i-logout"></use></svg>
+            <span class="nav-label">Logout</span>
+          </button>
+        </form>
+      </nav>
+
+      <p class="sidebar-note">Educational lab · not a real bank</p>
+    </aside>
+    <div class="scrim" data-nav-close hidden></div>
+
+    <div class="main-column">
+      <header class="topbar">
+        <div class="topbar-title">
+          <p class="eyebrow">Banking Transaction &amp; Concurrency Lab</p>
+          <h1>{{ page_title }}</h1>
+        </div>
+        <div class="topbar-actions">
+          <div class="sound-control" data-sound-root>
+            <button class="icon-button sound-toggle" type="button" data-sound-toggle aria-controls="sound-panel"
+                    aria-expanded="false" aria-label="Sound settings" title="Sound settings">
+              <svg class="icon" aria-hidden="true"><use data-sound-icon href="#i-volume"></use></svg>
+            </button>
+            <div class="card sound-panel" id="sound-panel" data-sound-panel role="group" aria-labelledby="sound-panel-title" hidden>
+              <div class="sound-panel-head">
+                <h2 id="sound-panel-title" class="sound-title">Notification sounds</h2>
+                <label class="switch">
+                  <input type="checkbox" role="switch" data-sound-enabled>
+                  <span class="switch-track" aria-hidden="true"></span>
+                  <span class="sr-only">Notification sounds on</span>
+                </label>
+              </div>
+              <div class="sound-field">
+                <label for="sound-volume">Volume</label>
+                <output for="sound-volume" data-sound-volume-value>60%</output>
+              </div>
+              <input class="sound-range" id="sound-volume" type="range" min="0" max="100" step="5" data-sound-volume>
+              <fieldset class="sound-options">
+                <legend class="sound-legend">Play a sound for</legend>
+                <label class="sound-check"><input type="checkbox" data-sound-chat><span>Staff Chat messages<small>New messages from other staff</small></span></label>
+                <label class="sound-check"><input type="checkbox" data-sound-banking><span>Banking notifications<small>Successful deposits, withdrawals and transfers</small></span></label>
+              </fieldset>
+              <div class="sound-tests">
+                <button class="btn btn-secondary btn-sm" type="button" data-sound-test="chat">Test chat sound</button>
+                <button class="btn btn-secondary btn-sm" type="button" data-sound-test="deposit">Test banking sound</button>
+              </div>
+              <p class="muted small sound-status" data-sound-status role="status" aria-live="polite"></p>
+            </div>
+          </div>
+          {% if ws_path %}
+          <div class="bell-control" data-bell-root>
+            <button class="icon-button bell-toggle" type="button" data-bell-toggle aria-controls="bell-panel" aria-expanded="false"
+                    aria-label="Notifications, none unread" title="Live notifications">
+              <svg class="icon" aria-hidden="true"><use href="#i-bell"></use></svg>
+              <span class="bell-badge" data-bell-badge aria-hidden="true" hidden>0</span>
+            </button>
+            <div class="card bell-panel" id="bell-panel" data-bell-panel role="region" aria-labelledby="bell-title" hidden>
+              <div class="bell-head">
+                <h2 id="bell-title" class="bell-title">Live notifications</h2>
+                <span class="muted small" data-bell-summary>None unread</span>
+              </div>
+              <ul class="bell-list" data-bell-list aria-label="Recent live notifications"></ul>
+              <div class="bell-empty" data-bell-empty>
+                <svg class="icon" aria-hidden="true"><use href="#i-bell"></use></svg>
+                <p class="muted small">No live notifications in this browser tab yet.</p>
+              </div>
+              <div class="bell-actions">
+                <button class="btn btn-ghost btn-sm" type="button" data-bell-mark-all disabled>Mark all as read</button>
+                <a class="btn btn-secondary btn-sm" href="{% url 'bank:notifications' %}">View all notifications</a>
+              </div>
+              <p class="muted small bell-note">Session feed for this tab only — permanent records are in Transaction History.</p>
+            </div>
+          </div>
+          {% endif %}
+          <span class="ws-pill" data-ws-status data-state="connecting" role="status" aria-live="polite">
+            <span class="ws-dot" aria-hidden="true"></span>
+            <span data-ws-label>Connecting…</span>
+          </span>
+          <a class="user-chip" href="{% url 'bank:profile' %}" title="Profile">
+            <span class="avatar" aria-hidden="true">{{ user.get_username|slice:":1"|upper }}</span>
+            <span class="user-name">{{ user.get_username }}</span>
+          </a>
+        </div>
+      </header>
+
+      <main id="main" class="content" tabindex="-1">
+        {% block content %}{% endblock %}
+      </main>
+    </div>
+  </div>
+
+  <nav class="bottom-nav" aria-label="Mobile navigation">
+    <a class="bottom-link{% if nav == 'overview' %} is-active{% endif %}" href="{% url 'bank:overview' %}"{% if nav == 'overview' %} aria-current="page"{% endif %}>
+      <svg class="icon" aria-hidden="true"><use href="#i-overview"></use></svg><span>Overview</span></a>
+    <a class="bottom-link{% if nav == 'accounts' %} is-active{% endif %}" href="{% url 'bank:accounts' %}"{% if nav == 'accounts' %} aria-current="page"{% endif %}>
+      <svg class="icon" aria-hidden="true"><use href="#i-accounts"></use></svg><span>Accounts</span></a>
+    <a class="bottom-link{% if nav == 'transfer' %} is-active{% endif %}" href="{% url 'bank:transfer' %}"{% if nav == 'transfer' %} aria-current="page"{% endif %}>
+      <svg class="icon" aria-hidden="true"><use href="#i-transfer"></use></svg><span>Transfer</span></a>
+    <a class="bottom-link{% if nav == 'transactions' %} is-active{% endif %}" href="{% url 'bank:transactions' %}"{% if nav == 'transactions' %} aria-current="page"{% endif %}>
+      <svg class="icon" aria-hidden="true"><use href="#i-history"></use></svg><span>History</span></a>
+    <button class="bottom-link" type="button" data-nav-open aria-controls="sidebar" aria-expanded="false">
+      <svg class="icon" aria-hidden="true"><use href="#i-menu"></use></svg><span>More</span></button>
+  </nav>
+
+  {% if ws_path %}<div class="toast-region" data-toast-region role="status" aria-live="polite" aria-label="New banking notifications"></div>{% endif %}
+
+  <script src="{% static 'bank/js/sounds.js' %}" defer></script>
+  {% if ws_path %}<script src="{% static 'bank/js/live.js' %}" defer></script>{% endif %}
+  <script src="{% static 'bank/js/app.js' %}" defer></script>
+  {% block scripts %}{% endblock %}
+</body>
+</html>

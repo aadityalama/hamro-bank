@@ -1,0 +1,783 @@
+<!DOCTYPE html>
+<!--
+  Staff Chat client tests (chat practical, Step 3).
+  Runs account/static/bank/js/chat.js against a fake WebSocket, a fake history API and fake timers.
+  Run by account.tests.ChatClientHarnessTests with headless Chrome (--dump-dom); results are
+  written as JSON into <pre id="results">. It can also be opened directly in a browser.
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Staff Chat client tests</title>
+  <link rel="stylesheet" href="../static/bank/css/app.css">
+  <style>
+    body { padding: 16px; }
+    .harness-root { width: 720px; height: 520px; margin-bottom: 8px; }
+    .harness-root .chat-card { height: 520px; min-height: 0; }
+  </style>
+</head>
+<body>
+<template id="chat-template">
+  <section class="card chat-card" data-chat-root data-chat-manual>
+    <header class="chat-header">
+      <span class="ws-pill" data-chat-status data-state="connecting"><span class="ws-dot"></span><span data-chat-status-label>Connecting…</span></span>
+      <button class="btn btn-ghost btn-sm" type="button" data-chat-reconnect hidden>Reconnect</button>
+      <button type="button" data-chat-online-toggle aria-expanded="false"><span data-chat-online-toggle-label></span></button>
+    </header>
+    <aside data-chat-members><span data-chat-online-count></span><p data-chat-members-note></p><ul data-chat-members-list></ul></aside>
+    <div class="chat-notice" data-chat-notice role="alert" hidden></div>
+    <div class="chat-body">
+      <div class="chat-scroll" data-chat-scroll tabindex="0">
+        <div class="chat-older">
+          <button class="btn btn-secondary btn-sm" type="button" data-chat-older hidden>Load older messages</button>
+          <p class="muted small" data-chat-beginning hidden>Beginning of the conversation</p>
+        </div>
+        <div class="chat-state" data-chat-state></div>
+        <ol class="chat-list" data-chat-list></ol>
+      </div>
+      <button class="chat-jump" type="button" data-chat-jump hidden><span data-chat-jump-label>New messages</span></button>
+    </div>
+    <form class="chat-composer" data-chat-form novalidate>
+      <div class="chat-input-row">
+        <textarea class="chat-input" data-chat-input rows="1"></textarea>
+        <button class="btn btn-primary chat-send" type="submit" data-chat-send disabled><span>Send</span></button>
+      </div>
+      <p data-chat-typing hidden></p>
+      <p data-chat-composer-status></p>
+      <span data-chat-counter>0 / 1000</span>
+    </form>
+  </section>
+</template>
+<form data-logout-form id="logout" action="javascript:void(0)"></form>
+<div id="stage"></div>
+<pre id="results">pending</pre>
+
+<script src="../static/bank/js/chat.js"></script>
+<script>
+"use strict";
+
+/* ---------- fakes ---------- */
+
+class FakeSocket {
+  constructor(url) {
+    this.url = url; this.readyState = 0; this.sent = []; this.listeners = {}; this.closedByClient = null;
+    FakeSocket.instances.push(this);
+  }
+  addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); }
+  emit(type, event) { (this.listeners[type] || []).forEach((fn) => fn(event)); }
+  open() { this.readyState = 1; this.emit("open", {}); }
+  establish(username) { this.open(); this.push({ type: "connection.established", room: "single_room_chat", username, message: "Connected to the single room chat" }); }
+  push(obj) { this.emit("message", { data: JSON.stringify(obj) }); }
+  send(data) { if (this.readyState !== 1) throw new Error("socket not open"); this.sent.push(JSON.parse(data)); }
+  close(code) { if (this.readyState === 3) return; this.closedByClient = code || 1005; this.readyState = 3; this.emit("close", { code: code || 1005 }); }
+  drop(code) { this.readyState = 3; this.emit("close", { code: code || 1006 }); }
+}
+FakeSocket.OPEN = 1;
+FakeSocket.instances = [];
+
+class FakeClock {
+  constructor() { this.t = 0; this.timers = new Map(); this.next = 1; }
+  setTimeout(fn, ms) { const id = this.next++; this.timers.set(id, { fn, at: this.t + (ms || 0) }); return id; }
+  clearTimeout(id) { this.timers.delete(id); }
+  advance(ms) {
+    const end = this.t + ms;
+    for (;;) {
+      let dueId = null, due = null;
+      for (const [id, timer] of this.timers) if (timer.at <= end && (!due || timer.at < due.at)) { dueId = id; due = timer; }
+      if (!due) break;
+      this.timers.delete(dueId); this.t = due.at; due.fn();
+    }
+    this.t = end;
+  }
+}
+
+/** A fake /api/chat/history/ that follows the real API's rules (newest page, oldest first, next_before). */
+class FakeServer {
+  constructor() { this.db = []; this.requests = []; this.fail = []; this.holds = []; this.holdAll = false; }
+  async fetch(url) {
+    const query = new URL(url, "http://testserver").searchParams;
+    this.requests.push({ before: query.get("before"), limit: Number(query.get("limit")) });
+    const failure = this.fail.shift();
+    if (this.holdAll) await new Promise((resolve) => this.holds.push(resolve));
+    if (failure === "network") throw new TypeError("Failed to fetch");
+    if (failure) return { ok: false, status: failure, json: async () => ({ error: "x" }) };
+    const limit = Number(query.get("limit")) || 50;
+    let rows = this.db.slice();
+    const before = query.get("before");
+    if (before) {
+      const index = rows.findIndex((m) => m.message_id === before);
+      if (index < 0) return { ok: false, status: 400, json: async () => ({ error: "unknown before" }) };
+      rows = rows.slice(0, index);
+    }
+    const page = rows.slice(Math.max(0, rows.length - limit));
+    const hasMore = rows.length > page.length;
+    const body = { messages: page.map((m) => ({ ...m })), count: page.length, limit, has_more: hasMore, next_before: hasMore && page.length ? page[0].message_id : null };
+    return { ok: true, status: 200, json: async () => body };
+  }
+  release() { const holds = this.holds.splice(0); holds.forEach((resolve) => resolve()); }
+}
+
+let counter = 0;
+function msg(sender, text, iso) {
+  counter += 1;
+  const base = Date.UTC(2026, 11, 20, 9, 0, 0) + counter * 1000;
+  return { type: "chat.message", message_id: `00000000-0000-4000-8000-${String(counter).padStart(12, "0")}`,
+    sender, message: text === undefined ? `Message ${counter}` : text,
+    timestamp: iso || new Date(base).toISOString().replace("Z", "123+00:00").replace(/\.(\d{3})123/, ".$1123") };
+}
+
+async function settle() {
+  for (let i = 0; i < 5; i += 1) { await Promise.resolve(); await new Promise((r) => setTimeout(r, 0)); }
+}
+
+function setup(opts = {}) {
+  FakeSocket.instances = [];
+  const stage = document.getElementById("stage");
+  stage.replaceChildren();
+  const host = document.createElement("div");
+  host.className = "harness-root";
+  host.appendChild(document.getElementById("chat-template").content.cloneNode(true));
+  stage.appendChild(host);
+  const root = host.querySelector("[data-chat-root]");
+  const clock = new FakeClock();
+  const server = opts.server || new FakeServer();
+  const order = [];
+  class LoggedSocket extends FakeSocket { constructor(url) { super(url); order.push("socket"); } }
+  const soundCalls = [];
+  const sounds = { notify(kind, id) { soundCalls.push([kind, id]); return Promise.resolve(true); } };
+  const chat = BankChat.create({
+    root, wsPath: "/ws/chat/", historyUrl: "/api/chat/history/", username: opts.username || "alice", loginUrl: "/login/?next=/chat/",
+    WebSocketImpl: LoggedSocket, sounds,
+    fetchImpl: (url) => { order.push("fetch"); return server.fetch(url); },
+    setTimeout: (fn, ms) => clock.setTimeout(fn, ms), clearTimeout: (id) => clock.clearTimeout(id),
+    now: () => new Date(Date.UTC(2026, 11, 20, 12, 0, 0) + clock.t),
+  });
+  const q = (sel) => root.querySelector(sel);
+  return { root, chat, clock, server, order, q, soundCalls, sock: () => FakeSocket.instances[FakeSocket.instances.length - 1] };
+}
+
+async function started(opts) {
+  const t = setup(opts);
+  t.sock().establish(opts && opts.username || "alice");
+  await settle();
+  return t;
+}
+
+function rendered(t) { return Array.from(t.root.querySelectorAll(".chat-msg")).map((li) => li.dataset.messageId); }
+function texts(t) { return Array.from(t.root.querySelectorAll(".chat-bubble")).map((b) => b.lastChild.textContent); }
+function type(t, value) { const input = t.q("[data-chat-input]"); input.value = value; input.dispatchEvent(new Event("input", { bubbles: true })); }
+function key(t, opts) {
+  const event = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...opts });
+  t.q("[data-chat-input]").dispatchEvent(event);
+  return event;
+}
+function chatFrames(socket) { return socket.sent.filter((f) => f.type === "chat.message"); }
+
+/* ---------- tests ---------- */
+
+const tests = {};
+function test(name, fn) { tests[name] = fn; }
+function check(condition, message) { if (!condition) throw new Error(message); }
+function eq(actual, expected, message) {
+  const a = JSON.stringify(actual), e = JSON.stringify(expected);
+  if (a !== e) throw new Error(`${message}: expected ${e}, got ${a}`);
+}
+
+test("helpers: ws/wss follows the page protocol", async () => {
+  eq(BankChat.buildSocketUrl({ protocol: "http:", host: "127.0.0.1:8001" }, "/ws/chat/"), "ws://127.0.0.1:8001/ws/chat/", "http page");
+  eq(BankChat.buildSocketUrl({ protocol: "https:", host: "lab.example" }, "/ws/chat/"), "wss://lab.example/ws/chat/", "https page");
+  eq(BankChat.initials("pm-practical-staff"), "PS", "initials of a hyphenated name: first and last part");
+  check(BankChat.initials("chat-check-alpha") !== BankChat.initials("chat-check-bravo"), "similar names stay distinguishable");
+  eq(BankChat.initials("rajkumar"), "RA", "initials of a single word");
+  check(BankChat.timeKey("2026-12-20T09:00:00.000002+00:00") > BankChat.timeKey("2026-12-20T09:00:00.000001+00:00"), "microsecond order");
+  check(BankChat.timeKey("2026-12-20T09:00:00+00:00") < BankChat.timeKey("2026-12-20T09:00:00.5+00:00"), "timestamps without a fraction");
+});
+
+test("connects to /ws/chat/ before loading history and renders it in order", async () => {
+  const server = new FakeServer();
+  const a = msg("bob", "first"), b = msg("alice", "second"), c = msg("bob", "third");
+  server.db.push(a, b, c);
+  const t = setup({ server });
+  eq(t.order[0], "socket", "the socket opens first");
+  t.sock().establish("alice");
+  await settle();
+  eq(t.order.slice(0, 2), ["socket", "fetch"], "history is fetched after the live subscription");
+  check(t.sock().url.endsWith("/ws/chat/"), "chat socket path");
+  eq(rendered(t), [a.message_id, b.message_id, c.message_id], "chronological order");
+  eq(texts(t), ["first", "second", "third"], "texts");
+  check(t.root.querySelector(`[data-message-id="${b.message_id}"]`).classList.contains("is-own"), "own message is marked");
+  check(!t.root.querySelector(`[data-message-id="${a.message_id}"]`).classList.contains("is-own"), "other message not own");
+  eq(t.q("[data-chat-status]").dataset.state, "connected", "status pill");
+  check(t.q("[data-chat-state]").hidden, "no empty/loading state when messages exist");
+  eq(t.server.requests[0], { before: null, limit: 50 }, "newest 50 first");
+});
+
+test("date separators, avatars and timestamps", async () => {
+  const server = new FakeServer();
+  server.db.push(msg("bob", "yesterday", "2026-12-19T09:00:00.000100+00:00"), msg("bob", "today 1", "2026-12-20T09:00:00.000100+00:00"),
+    msg("bob", "today 2", "2026-12-20T09:01:00.000100+00:00"));
+  const t = await started({ server });
+  const seps = Array.from(t.root.querySelectorAll(".chat-date")).map((s) => s.textContent);
+  eq(seps.length, 2, "two day separators");
+  eq(seps[1], "Today", "today label");
+  eq(t.root.querySelector(".chat-msg .avatar").textContent, "BO", "initials avatar");
+  check(t.root.querySelectorAll(".chat-msg.is-cont").length === 1, "consecutive messages are grouped");
+  check(t.root.querySelector(".chat-msg time").getAttribute("datetime") === "2026-12-19T09:00:00.000100+00:00", "machine-readable time");
+});
+
+test("empty state, and no fabricated messages", async () => {
+  const t = await started({});
+  eq(rendered(t).length, 0, "no messages invented");
+  check(!t.q("[data-chat-state]").hidden, "empty state visible");
+  check(t.q("[data-chat-state]").textContent.includes("No messages yet"), "empty text");
+  check(t.q("[data-chat-older]").hidden, "no older button");
+});
+
+test("HTML-like content is shown as text, never parsed", async () => {
+  window.__xss = undefined;
+  const t = await started({});
+  t.sock().push(msg("<b>evil</b>", '<img src=x onerror="window.__xss=1"><script>window.__xss=2<\/script>'));
+  await settle();
+  eq(t.root.querySelectorAll(".chat-list img, .chat-list script, .chat-list b").length, 0, "no elements created from content");
+  eq(texts(t)[0], '<img src=x onerror="window.__xss=1"><script>window.__xss=2<\/script>', "exact text");
+  check(t.root.querySelector(".chat-meta strong").textContent === "<b>evil</b>", "sender as text");
+  await settle();
+  eq(window.__xss, undefined, "no script ran");
+});
+
+test("duplicates by message_id are shown once", async () => {
+  const server = new FakeServer();
+  const a = msg("bob", "hello");
+  server.db.push(a);
+  const t = await started({ server });
+  const b = msg("bob", "again");
+  t.sock().push(a); t.sock().push(b); t.sock().push(b);
+  await settle();
+  eq(rendered(t), [a.message_id, b.message_id], "each message once");
+});
+
+test("live events during the initial history load are buffered and merged", async () => {
+  const server = new FakeServer();
+  const a = msg("bob", "saved"), b = msg("bob", "saved too");
+  server.db.push(a, b);
+  server.holdAll = true;
+  const t = setup({ server });
+  t.sock().establish("alice");
+  await settle();
+  const c = msg("carol", "live during load");
+  t.sock().push(b);  // already in history
+  t.sock().push(c);  // new
+  await settle();
+  eq(t.chat.debug.state().buffered, 2, "buffered while loading");
+  eq(rendered(t).length, 0, "nothing rendered before history arrives");
+  server.holdAll = false; server.release();
+  await settle();
+  eq(rendered(t), [a.message_id, b.message_id, c.message_id], "merged without loss or duplicates");
+  eq(t.chat.debug.state().buffered, 0, "buffer emptied");
+});
+
+test("history loaded before the socket connects is reconciled once connected", async () => {
+  const server = new FakeServer();
+  const a = msg("bob", "old");
+  server.db.push(a);
+  const t = setup({ server });
+  t.sock().drop(1006);            // first connection attempt fails: history loads offline
+  await settle();
+  eq(rendered(t), [a.message_id], "history shown while offline");
+  const missed = msg("bob", "sent before we subscribed");
+  server.db.push(missed);
+  t.clock.advance(1000);
+  t.sock().establish("alice");
+  await settle();
+  eq(rendered(t), [a.message_id, missed.message_id], "gap closed by reconciliation");
+});
+
+test("load older messages keeps the scroll position and stable order", async () => {
+  const server = new FakeServer();
+  for (let i = 0; i < 120; i += 1) server.db.push(msg(i % 2 ? "bob" : "carol"));
+  const t = await started({ server });
+  eq(rendered(t).length, 50, "newest 50");
+  check(!t.q("[data-chat-older]").hidden, "older button visible");
+  const scroll = t.q("[data-chat-scroll]");
+  scroll.scrollTop = 0;
+  const anchor = t.root.querySelector(".chat-msg");
+  const before = anchor.getBoundingClientRect().top;
+  t.q("[data-chat-older]").click();
+  await settle();
+  eq(server.requests[1], { before: server.db[70].message_id, limit: 50 }, "next_before cursor used");
+  eq(rendered(t).length, 100, "100 after one older page");
+  const anchorAfter = t.root.querySelector(`[data-message-id="${anchor.dataset.messageId}"]`);
+  check(Math.abs(anchorAfter.getBoundingClientRect().top - before) <= 2, `scroll preserved (${before} vs ${anchorAfter.getBoundingClientRect().top})`);
+  t.q("[data-chat-older]").click();
+  await settle();
+  eq(rendered(t), server.db.map((m) => m.message_id), "all 120 in chronological order");
+  check(t.q("[data-chat-older]").hidden, "older button hidden at the beginning");
+  check(!t.q("[data-chat-beginning]").hidden, "beginning marker shown");
+});
+
+test("load older keeps the text in place when the anchor joins a same-sender group", async () => {
+  const server = new FakeServer();
+  for (let i = 0; i < 60; i += 1) server.db.push(msg("bob"));   // one sender: messages group together
+  const t = await started({ server });
+  const scroll = t.q("[data-chat-scroll]");
+  scroll.scrollTop = 0;
+  const first = t.root.querySelector(".chat-msg");
+  check(!first.classList.contains("is-cont"), "anchor starts a group before loading");
+  const id = first.dataset.messageId;
+  const before = first.querySelector(".chat-bubble").getBoundingClientRect().top;
+  t.q("[data-chat-older]").click();
+  await settle();
+  const anchor = t.root.querySelector(`[data-message-id="${id}"]`);
+  check(anchor.classList.contains("is-cont"), "anchor is now a continuation (its name line is hidden)");
+  const after = anchor.querySelector(".chat-bubble").getBoundingClientRect().top;
+  check(Math.abs(after - before) <= 2, `text stayed in place (${before} vs ${after})`);
+  eq(rendered(t), server.db.map((m) => m.message_id), "all 60 in order");
+});
+
+test("auto-scroll only near the bottom, otherwise a new-messages indicator", async () => {
+  const server = new FakeServer();
+  for (let i = 0; i < 40; i += 1) server.db.push(msg("bob"));
+  const t = await started({ server });
+  const scroll = t.q("[data-chat-scroll]");
+  check(scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 2, "starts at the bottom");
+  t.sock().push(msg("bob", "while at bottom"));
+  await settle();
+  check(scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 2, "followed the new message");
+  check(t.q("[data-chat-jump]").hidden, "no indicator at the bottom");
+  scroll.scrollTop = 0;
+  t.sock().push(msg("bob", "while reading old"));
+  await settle();
+  eq(scroll.scrollTop, 0, "did not jump while reading");
+  check(!t.q("[data-chat-jump]").hidden, "indicator shown");
+  eq(t.q("[data-chat-jump-label]").textContent, "1 new message", "indicator count");
+  t.q("[data-chat-jump]").click();
+  check(scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 2, "jumped to the newest");
+  check(t.q("[data-chat-jump]").hidden, "indicator cleared");
+});
+
+test("reconnect recovers missed messages through history, without duplicates", async () => {
+  const server = new FakeServer();
+  for (let i = 0; i < 5; i += 1) server.db.push(msg("bob"));
+  const t = await started({ server });
+  t.sock().drop(1006);
+  eq(t.q("[data-chat-status]").dataset.state, "connecting", "reconnecting state");
+  const missed = [msg("bob", "m1"), msg("carol", "m2"), msg("bob", "m3")];
+  server.db.push(...missed);
+  t.clock.advance(1000);
+  eq(FakeSocket.instances.length, 2, "one reconnect after 1s");
+  server.holdAll = true;
+  t.sock().establish("alice");
+  await settle();
+  t.sock().push(missed[2]);                 // also arrives live during reconciliation
+  const after = msg("carol", "after");
+  server.db.push(after);
+  t.sock().push(after);
+  server.holdAll = false; server.release();
+  await settle();
+  eq(rendered(t), server.db.map((m) => m.message_id), "every message once, in order");
+});
+
+test("a large gap after reconnect shows the newest pages and a notice", async () => {
+  const server = new FakeServer();
+  for (let i = 0; i < 10; i += 1) server.db.push(msg("bob"));
+  const t = await started({ server });
+  const oldIds = rendered(t);
+  t.sock().drop(1006);
+  for (let i = 0; i < 300; i += 1) server.db.push(msg("carol"));
+  t.clock.advance(1000);
+  t.sock().establish("alice");
+  await settle();
+  const ids = rendered(t);
+  eq(ids.length, 250, "five pages recovered");
+  check(!ids.some((id) => oldIds.includes(id)), "stale messages above the gap removed");
+  eq(ids, server.db.slice(-250).map((m) => m.message_id), "newest 250 in order");
+  check(!t.q("[data-chat-notice]").hidden, "gap notice shown");
+  check(!t.q("[data-chat-older]").hidden, "older messages still reachable");
+});
+
+test("close code 4003 stops reconnecting and asks to sign in", async () => {
+  const t = await started({});
+  t.sock().drop(4003);
+  t.clock.advance(120000);
+  eq(FakeSocket.instances.length, 1, "no reconnect after 4003");
+  eq(t.q("[data-chat-status-label]").textContent, "Session ended", "status");
+  check(t.q("[data-chat-notice] a").getAttribute("href") === "/login/?next=/chat/", "sign-in link");
+  check(t.q("[data-chat-send]").disabled, "composer disabled");
+});
+
+test("reconnect attempts are bounded, then a manual Reconnect button", async () => {
+  const t = await started({});
+  t.sock().drop(1006);
+  for (const seconds of BankChat.BACKOFF_SECONDS) { t.clock.advance(seconds * 1000); await settle(); t.sock().drop(1006); await settle(); }
+  eq(FakeSocket.instances.length, 1 + BankChat.BACKOFF_SECONDS.length, "1 + 6 attempts");
+  t.clock.advance(600000);
+  eq(FakeSocket.instances.length, 7, "no further automatic attempts");
+  eq(t.q("[data-chat-status]").dataset.state, "disconnected", "disconnected state");
+  check(!t.q("[data-chat-reconnect]").hidden, "Reconnect button");
+  t.q("[data-chat-reconnect]").click();
+  eq(FakeSocket.instances.length, 8, "manual reconnect");
+});
+
+test("failed handshakes check the session: 401 stops the client", async () => {
+  const t = await started({});
+  t.server.fail.push(401);
+  t.sock().drop(1006);   // dropped connection -> reconnect after 1s
+  t.clock.advance(1000);
+  t.sock().drop(1006);   // handshake refused (signed out elsewhere): probe the session
+  await settle();
+  t.clock.advance(600000);
+  eq(FakeSocket.instances.length, 2, "stopped after the 401");
+  eq(t.q("[data-chat-status-label]").textContent, "Session ended", "status");
+});
+
+test("history 401, 403 and network errors show the right state", async () => {
+  let t = setup({}); t.server.fail.push(401); t.sock().establish("alice"); await settle();
+  check(t.q("[data-chat-state]").textContent.includes("Session ended"), "401 state");
+  eq(t.chat.debug.state().stopped, true, "401 stops");
+  check(t.sock().readyState === 3, "socket closed after 401");
+  t = setup({}); t.server.fail.push(403); t.sock().establish("alice"); await settle();
+  check(t.q("[data-chat-state]").textContent.includes("Access denied"), "403 state");
+  t = setup({}); t.server.fail.push("network"); t.sock().establish("alice"); await settle();
+  check(t.q("[data-chat-state]").textContent.includes("could not be loaded"), "network error state");
+  t.server.db.push(msg("bob", "recovered"));
+  t.q("[data-chat-state] button").click();
+  await settle();
+  eq(texts(t), ["recovered"], "Try again loads history");
+});
+
+test("composer: empty, whitespace, 1000 and 1001 characters, control characters", async () => {
+  const t = await started({});
+  const send = t.q("[data-chat-send]");
+  check(send.disabled, "empty disables send");
+  type(t, "   \n  "); check(send.disabled, "whitespace disables send");
+  type(t, "a".repeat(1000)); check(!send.disabled, "1000 allowed");
+  eq(t.q("[data-chat-counter]").textContent, "1000 / 1000", "counter");
+  type(t, "a".repeat(1001)); check(send.disabled, "1001 refused");
+  eq(t.q("[data-chat-counter]").dataset.over, "true", "counter flags over limit");
+  type(t, "😀".repeat(1000)); check(!send.disabled, "1000 emoji = 1000 characters (code points, as the server counts)");
+  type(t, "  " + "b".repeat(1000) + "  "); check(!send.disabled, "surrounding spaces are trimmed like the server");
+  type(t, "bell\u0007"); check(send.disabled, "control characters refused");
+  key(t, {});
+  eq(chatFrames(t.sock()).length, 0, "nothing invalid was sent");
+});
+
+test("Enter sends, Shift+Enter adds a newline, no repeated submissions, no optimistic bubble", async () => {
+  const t = await started({});
+  type(t, "line one");
+  const shift = key(t, { shiftKey: true });
+  check(!shift.defaultPrevented, "Shift+Enter keeps the newline");
+  eq(chatFrames(t.sock()).length, 0, "Shift+Enter does not send");
+  type(t, "  hello team  ");
+  const enter = key(t, {});
+  check(enter.defaultPrevented, "Enter handled");
+  key(t, {}); t.q("[data-chat-send]").click(); t.q("[data-chat-form]").requestSubmit();
+  eq(chatFrames(t.sock()), [{ type: "chat.message", message: "hello team" }], "exactly one frame, trimmed, only type+message");
+  check(t.q("[data-chat-send]").disabled, "send disabled while waiting");
+  check(t.q("[data-chat-input]").readOnly, "text locked while waiting");
+  eq(rendered(t).length, 0, "not shown before the server confirms");
+  const echo = msg("alice", "hello team");
+  t.sock().push(echo);
+  await settle();
+  eq(rendered(t), [echo.message_id], "shown after confirmation");
+  eq(t.q("[data-chat-input]").value, "", "composer cleared after confirmation");
+  check(!t.q("[data-chat-input]").readOnly, "unlocked");
+});
+
+test("server error keeps the unsent text", async () => {
+  const t = await started({});
+  type(t, "please save me"); key(t, {});
+  t.sock().push({ type: "error", message: "Message could not be saved. It was not sent; please try again." });
+  await settle();
+  eq(t.q("[data-chat-input]").value, "please save me", "text preserved");
+  check(t.q("[data-chat-composer-status]").textContent.includes("could not be saved"), "error shown");
+  check(!t.q("[data-chat-send]").disabled, "can try again manually");
+  eq(rendered(t).length, 0, "nothing rendered");
+});
+
+test("not connected: send keeps the text and sends nothing", async () => {
+  const t = await started({});
+  t.sock().drop(1006);
+  type(t, "offline text");
+  check(t.q("[data-chat-send]").disabled, "send disabled while disconnected");
+  key(t, {});
+  eq(t.q("[data-chat-input]").value, "offline text", "text preserved");
+});
+
+test("uncertain message after a disconnect is never resent; history decides (saved)", async () => {
+  const t = await started({});
+  type(t, "did it save?"); key(t, {});
+  const first = t.sock();
+  first.drop(1006);
+  check(t.q("[data-chat-composer-status]").textContent.includes("not resent"), "uncertain notice");
+  t.server.db.push(msg("alice", "did it save?"));   // the server had stored it
+  t.clock.advance(1000);
+  t.sock().establish("alice");
+  await settle();
+  eq(chatFrames(t.sock()).length, 0, "no automatic resend");
+  eq(texts(t), ["did it save?"], "found through history");
+  eq(t.q("[data-chat-input]").value, "", "composer cleared only after history confirmed it");
+  check(t.q("[data-chat-composer-status]").textContent.includes("saved"), "confirmation shown");
+});
+
+test("uncertain message after a disconnect is never resent; history decides (not saved)", async () => {
+  const t = await started({});
+  type(t, "lost in transit"); key(t, {});
+  t.sock().drop(1006);
+  t.clock.advance(1000);
+  t.sock().establish("alice");
+  await settle();
+  eq(chatFrames(t.sock()).length, 0, "no automatic resend");
+  eq(t.q("[data-chat-input]").value, "lost in transit", "text kept");
+  check(t.q("[data-chat-composer-status]").textContent.includes("not saved"), "told it was not saved");
+  check(!t.q("[data-chat-send]").disabled, "user may resend manually");
+});
+
+test("saved but live delivery failed: confirmed through history by message_id", async () => {
+  const t = await started({});
+  type(t, "broadcast will fail"); key(t, {});
+  const saved = msg("alice", "broadcast will fail");
+  t.server.db.push(saved);
+  t.sock().push({ type: "error", message: "Message saved, but live delivery failed. It is available in the chat history.", message_id: saved.message_id });
+  await settle();
+  eq(rendered(t), [saved.message_id], "rendered from history");
+  eq(t.q("[data-chat-input]").value, "", "composer cleared");
+  check(t.q("[data-chat-composer-status]").textContent.includes("Live delivery"), "explains the partial failure");
+});
+
+test("no confirmation within the timeout: history check, no resend", async () => {
+  const t = await started({});
+  type(t, "slow server"); key(t, {});
+  t.clock.advance(10000);
+  await settle();
+  eq(chatFrames(t.sock()).length, 1, "still only the original frame");
+  eq(t.q("[data-chat-input]").value, "slow server", "text kept");
+  check(t.q("[data-chat-composer-status]").textContent.includes("not saved"), "result reported");
+});
+
+test("pong is handled and logout stops reconnecting", async () => {
+  const t = await started({});
+  check(t.chat.ping(), "ping sent");
+  eq(t.sock().sent[t.sock().sent.length - 1], { type: "ping" }, "ping frame");
+  t.sock().push({ type: "pong", message: "pong" });
+  check(typeof t.chat.debug.state().lastPongMs === "number", "pong recorded");
+  document.getElementById("logout").dispatchEvent(new Event("submit", { cancelable: true }));
+  check(t.sock().closedByClient === 1000, "socket closed on logout");
+  t.clock.advance(600000);
+  eq(FakeSocket.instances.length, 1, "no reconnect after logout");
+  t.chat.destroy();
+});
+
+/* ---------- Step 4: presence and typing ---------- */
+
+function presenceFrame(version, members) {
+  return { type: "presence.state", version, online_count: members.filter((m) => m.online).length, members };
+}
+const TEAM = [
+  { username: "alice", name: "Alice Admin", online: true },
+  { username: "bob", name: "", online: true },
+  { username: "carol", name: "Carol Clerk", online: false },
+];
+function memberRows(t) {
+  return Array.from(t.root.querySelectorAll(".chat-member")).map((li) =>
+    `${li.dataset.username}:${li.classList.contains("is-online") ? "on" : "off"}`);
+}
+function typingText(t) { const p = t.q("[data-chat-typing]"); return p.hidden ? "" : p.textContent; }
+function frames(socket, type) { return socket.sent.filter((f) => f.type === type); }
+
+test("subscribes to presence only after the connection is established", async () => {
+  const t = setup({});
+  t.sock().open();
+  eq(t.sock().sent.length, 0, "nothing sent before connection.established");
+  t.sock().push({ type: "connection.established", room: "single_room_chat", username: "alice", message: "x" });
+  await settle();
+  eq(frames(t.sock(), "presence.subscribe"), [{ type: "presence.subscribe" }], "exactly one subscribe frame, only a type");
+});
+
+test("presence snapshot renders the staff list, online first, with a live count", async () => {
+  const t = await started({});
+  check(t.q("[data-chat-members-list]").children.length === 0, "no invented members before the server reports");
+  eq(t.q("[data-chat-online-count]").textContent, "—", "no fake count before the server reports");
+  t.sock().push(presenceFrame(3, TEAM));
+  eq(memberRows(t), ["alice:on", "bob:on", "carol:off"], "online first, then offline");
+  eq(t.q("[data-chat-online-count]").textContent, "2 online", "count");
+  eq(t.q("[data-chat-online-toggle-label]").textContent, "2 online", "mobile toggle label");
+  check(t.q('[data-username="alice"] strong').textContent === "Alice Admin (you)", "own entry marked");
+  check(t.q('[data-username="bob"] strong').textContent === "bob", "username when there is no name");
+  check(t.q('[data-username="carol"] .chat-member-status').textContent === "Offline", "offline label");
+  check(t.q("[data-chat-members-note]").hidden, "note hidden while live");
+});
+
+test("presence names are rendered as text", async () => {
+  const t = await started({});
+  t.sock().push(presenceFrame(1, [{ username: "<b>x</b>", name: '<img src=x onerror="window.__xss=3">', online: true }]));
+  eq(t.root.querySelectorAll("[data-chat-members-list] img, [data-chat-members-list] b").length, 0, "no elements from names");
+  eq(window.__xss, undefined, "no script ran");
+});
+
+test("older presence snapshots are ignored; online count follows the latest", async () => {
+  const t = await started({});
+  t.sock().push(presenceFrame(10, TEAM));
+  t.sock().push(presenceFrame(9, TEAM.map((m) => ({ ...m, online: false }))));   // late, out of order
+  eq(t.q("[data-chat-online-count]").textContent, "2 online", "stale snapshot ignored");
+  t.sock().push(presenceFrame(11, TEAM.map((m) => ({ ...m, online: true }))));
+  eq(t.q("[data-chat-online-count]").textContent, "3 online", "newer snapshot applied");
+});
+
+test("disconnect pauses presence instead of showing stale status; reconnect resubscribes", async () => {
+  const t = await started({});
+  t.sock().push(presenceFrame(50, TEAM));
+  t.sock().push({ type: "typing", username: "bob", typing: true });
+  t.sock().drop(1006);
+  eq(t.q("[data-chat-members-list]").children.length, 0, "list cleared");
+  eq(t.q("[data-chat-online-count]").textContent, "—", "count cleared");
+  check(!t.q("[data-chat-members-note]").hidden && t.q("[data-chat-members-note]").textContent.includes("paused"), "paused note");
+  eq(typingText(t), "", "typing indicators cleared");
+  t.clock.advance(1000);
+  t.sock().establish("alice");
+  await settle();
+  eq(frames(t.sock(), "presence.subscribe").length, 1, "subscribed again on the new socket");
+  t.sock().push(presenceFrame(1, TEAM));   // a lower version after reconnect is accepted (fresh subscription)
+  eq(t.q("[data-chat-online-count]").textContent, "2 online", "fresh state after reconnect");
+});
+
+test("presence.unavailable shows a notice, not a fake list", async () => {
+  const t = await started({});
+  t.sock().push({ type: "presence.unavailable", message: "Online status is temporarily unavailable." });
+  eq(t.q("[data-chat-members-list]").children.length, 0, "no list");
+  check(t.q("[data-chat-members-note]").textContent.includes("temporarily unavailable"), "note");
+});
+
+test("typing indicator: one, two, several, never yourself, stop and expiry", async () => {
+  const t = await started({});
+  t.sock().push(presenceFrame(1, TEAM));
+  t.sock().push({ type: "typing", username: "alice", typing: true });
+  eq(typingText(t), "", "own typing is never shown");
+  t.sock().push({ type: "typing", username: "bob", typing: true });
+  eq(typingText(t), "bob is typing…", "one");
+  t.sock().push({ type: "typing", username: "carol", typing: true });
+  eq(typingText(t), "bob and carol are typing…", "two");
+  t.sock().push({ type: "typing", username: "dave", typing: true });
+  eq(typingText(t), "Several people are typing…", "three or more");
+  t.sock().push({ type: "typing", username: "dave", typing: false });
+  eq(typingText(t), "bob and carol are typing…", "typing:false removes");
+  t.clock.advance(5000);
+  t.sock().push({ type: "typing", username: "bob", typing: true });   // bob refreshes, carol does not
+  t.clock.advance(1500);
+  eq(typingText(t), "bob is typing…", "carol expired after 6s without a refresh");
+  t.sock().push({ type: "typing", username: "<i>x</i>", typing: true });
+  eq(t.q("[data-chat-typing]").querySelectorAll("i").length, 0, "names as text");
+});
+
+test("typing indicator clears when that person's message arrives or they go offline", async () => {
+  const t = await started({});
+  t.sock().push(presenceFrame(1, TEAM));
+  t.sock().push({ type: "typing", username: "bob", typing: true });
+  t.sock().push({ type: "typing", username: "carol", typing: true });
+  t.sock().push(msg("bob", "done typing"));
+  await settle();
+  eq(typingText(t), "carol is typing…", "bob cleared by his message");
+  t.sock().push(presenceFrame(2, TEAM));   // carol is offline in this snapshot
+  eq(typingText(t), "", "carol cleared when offline");
+});
+
+test("outgoing typing: throttled start, idle stop, stop on clear and blur, none after send", async () => {
+  const t = await started({});
+  type(t, "h");
+  eq(frames(t.sock(), "typing.start").length, 0, "no typing events before presence is live");
+  t.sock().push(presenceFrame(1, TEAM));
+  type(t, "he"); type(t, "hel"); type(t, "hell");
+  eq(frames(t.sock(), "typing.start"), [{ type: "typing.start" }], "one start, only a type field");
+  t.clock.advance(3000); type(t, "hello");
+  eq(frames(t.sock(), "typing.start").length, 2, "refreshed after 3s of continued typing");
+  t.clock.advance(4000);
+  eq(frames(t.sock(), "typing.stop").length, 1, "stop after 4s idle");
+  type(t, "again"); type(t, "   ");
+  eq(frames(t.sock(), "typing.stop").length, 2, "stop when the box is emptied");
+  type(t, "blur me"); t.q("[data-chat-input]").dispatchEvent(new Event("blur"));
+  eq(frames(t.sock(), "typing.stop").length, 3, "stop on blur");
+  type(t, "send me"); key(t, {});
+  t.clock.advance(4000);
+  eq(frames(t.sock(), "typing.stop").length, 3, "no extra stop after sending (the server ends typing)");
+  eq(chatFrames(t.sock()).length, 1, "message sent");
+});
+
+test("members panel toggle: open, Escape closes, aria-expanded follows", async () => {
+  const t = await started({});
+  const toggle = t.q("[data-chat-online-toggle]"), panel = t.q("[data-chat-members]");
+  toggle.click();
+  check(panel.classList.contains("is-open") && toggle.getAttribute("aria-expanded") === "true", "opened");
+  document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+  check(!panel.classList.contains("is-open") && toggle.getAttribute("aria-expanded") === "false", "Escape closed it");
+  eq(document.activeElement, toggle, "focus returns to the toggle");
+  toggle.click(); document.body.click();
+  check(!panel.classList.contains("is-open"), "click outside closes");
+  t.chat.destroy();
+});
+
+/* ---------- notification sounds ---------- */
+
+test("sound: live messages from others only; never own, history, duplicates, typing or presence", async () => {
+  const server = new FakeServer();
+  server.db.push(msg("bob", "old one"), msg("carol", "old two"));        // history from PostgreSQL
+  const t = await started({ server });
+  eq(t.soundCalls, [], "history loaded silently");
+  const live = msg("bob", "live");
+  t.sock().push(live);
+  t.sock().push(live);                                                    // duplicate WebSocket event
+  t.sock().push(msg("alice", "my own"));                                  // own message
+  t.sock().push({ type: "typing", username: "bob", typing: true });
+  t.sock().push({ type: "presence.state", version: 1, online_count: 1, members: [] });
+  t.sock().push(server.db[0]);                                            // an old message re-delivered
+  await settle();
+  eq(t.soundCalls, [["chat", live.message_id]], "exactly one sound");
+});
+
+test("sound: messages recovered by reconnection or a saved-but-undelivered check stay silent", async () => {
+  const t = await started({});
+  t.sock().drop(1006);
+  t.server.db.push(msg("bob", "missed while offline"), msg("carol", "also missed"));
+  t.clock.advance(1000);
+  t.sock().establish("alice");
+  await settle();
+  eq(texts(t), ["missed while offline", "also missed"], "recovered from history");
+  eq(t.soundCalls, [], "no sounds for reconciliation");
+  type(t, "mine"); key(t, {});
+  const saved = msg("alice", "mine"); t.server.db.push(saved);
+  t.sock().push({ type: "error", message: "Message saved, but live delivery failed.", message_id: saved.message_id });
+  await settle();
+  eq(t.soundCalls, [], "no sound for the verified own message");
+});
+
+test("sound: a live message that arrives while history is loading still plays once", async () => {
+  const server = new FakeServer(); server.holdAll = true;
+  const t = setup({ server });
+  t.sock().establish("alice"); await settle();
+  const live = msg("bob", "during load");
+  t.sock().push(live);
+  server.db.push(live);                                                   // it is in the history too
+  server.holdAll = false; server.release(); await settle();
+  eq(t.soundCalls, [["chat", live.message_id]], "one sound, not repeated when history includes it");
+});
+
+test("unknown and malformed frames are ignored", async () => {
+  const t = await started({});
+  t.sock().emit("message", { data: "not json" });
+  t.sock().push({ type: "banking.deposit.success", amount: "10.00" });
+  t.sock().push({ type: "chat.message", message_id: 5, sender: "x", message: "bad", timestamp: "t" });
+  await settle();
+  eq(rendered(t).length, 0, "nothing rendered");
+  eq(t.q("[data-chat-status]").dataset.state, "connected", "still connected");
+});
+
+(async () => {
+  const results = [];
+  for (const [name, fn] of Object.entries(tests)) {
+    try { await fn(); results.push({ name, ok: true }); }
+    catch (error) { results.push({ name, ok: false, error: String(error && error.stack || error) }); }
+  }
+  document.getElementById("stage").replaceChildren();
+  document.getElementById("results").textContent = "RESULTS:" + JSON.stringify(results);
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<!--
+  Dashboard script (app.js) sound hooks: banking events and the receive-only chat socket used on
+  dashboard pages other than /chat/. Fake WebSocket + a stub sound API that records notify() calls.
+  Run by account.tests.SoundHarnessTests in headless Chrome; results go into <pre id="results">.
+-->
+<html lang="en">
+<head><meta charset="utf-8"><title>Dashboard sound hook tests</title></head>
+<body data-ws-path="/ws/notifications/" data-chat-notify-path="/ws/chat/?mode=notify">
+<span data-ws-status><span data-ws-label></span></span>
+<ul data-live-list></ul><p data-live-empty></p>
+<form data-logout-form id="logout" action="javascript:void(0)"></form>
+<pre id="results">pending</pre>
+<script>
+"use strict";
+class FakeSocket {
+  constructor(url) { this.url = url; this.readyState = 0; this.sent = []; this.listeners = {}; this.closedByClient = null; FakeSocket.all.push(this); }
+  addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); }
+  emit(type, event) { (this.listeners[type] || []).forEach((fn) => fn(event)); }
+  open() { this.readyState = 1; this.emit("open", {}); }
+  push(obj) { this.emit("message", { data: JSON.stringify(obj) }); }
+  send(d) { this.sent.push(JSON.parse(d)); }
+  close(code) { if (this.readyState === 3) return; this.closedByClient = code; this.readyState = 3; this.emit("close", { code: code || 1005 }); }
+  drop(code) { this.readyState = 3; this.emit("close", { code }); }
+}
+FakeSocket.OPEN = 1; FakeSocket.all = [];
+window.WebSocket = FakeSocket;
+
+const calls = [];
+const listeners = new Set();
+let prefs = { enabled: true, volume: 0.6, chat: true, banking: true };
+window.BankSounds = { instance: {
+  notify(kind, id) { calls.push([kind, id]); return Promise.resolve(true); },
+  prefs: () => ({ ...prefs }),
+  onChange(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+} };
+function setPrefs(p) { prefs = { ...prefs, ...p }; listeners.forEach((fn) => fn({ ...prefs })); }
+</script>
+<script src="../static/bank/js/app.js"></script>
+<script>
+"use strict";
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sockets = (suffix) => FakeSocket.all.filter((s) => s.url.endsWith(suffix));
+const bank = () => sockets("/ws/notifications/").pop();
+const chat = () => sockets("/ws/chat/?mode=notify").pop();
+const tests = {};
+function test(name, fn) { tests[name] = fn; }
+function check(c, m) { if (!c) throw new Error(m); }
+function eq(a, e, m) { const x = JSON.stringify(a), y = JSON.stringify(e); if (x !== y) throw new Error(`${m}: expected ${y}, got ${x}`); }
+const banking = (type, id) => ({ type, event_id: id, operation: "Deposit", amount: "10.00", message: "ok", reference: "R", timestamp: "2026-12-20T10:00:00+00:00" });
+const chatMsg = (sender, id) => ({ type: "chat.message", message_id: id, sender, message: "hi", timestamp: "2026-12-20T10:00:00+00:00" });
+
+test("a dashboard page opens the banking socket and a receive-only chat socket", async () => {
+  eq(sockets("/ws/notifications/").length, 1, "banking socket");
+  eq(sockets("/ws/chat/?mode=notify").length, 1, "chat notify socket");
+  bank().open(); bank().push({ type: "connection.established" });
+  chat().open(); chat().push({ type: "connection.established", username: "alice", mode: "notify" });
+  eq(chat().sent, [], "the chat notify socket never sends anything");
+});
+
+test("successful banking events play the matching sound once per event_id", async () => {
+  calls.length = 0;
+  bank().push(banking("banking.deposit.success", "e1"));
+  bank().push(banking("banking.deposit.success", "e1"));        // duplicate WebSocket event
+  bank().push(banking("banking.withdrawal.success", "e2"));
+  bank().push(banking("banking.transfer.success", "e3"));
+  eq(calls, [["deposit", "e1"], ["withdrawal", "e2"], ["transfer", "e3"]], "sounds");
+});
+
+test("errors, test events and anything that is not a success play nothing", async () => {
+  calls.length = 0;
+  bank().push({ type: "error", message: "x" });
+  bank().push({ type: "lab.test_event", message: "hello" });
+  bank().push({ type: "pong" });
+  bank().push(banking("banking.deposit.failed", "f1"));
+  bank().push({ type: "banking.deposit.success" });             // no event_id
+  eq(calls, [], "silent");
+});
+
+test("chat on other pages: messages from others play once, own/typing/presence never", async () => {
+  calls.length = 0;
+  chat().push(chatMsg("bob", "m1"));
+  chat().push(chatMsg("alice", "m2"));                          // own message
+  chat().push({ type: "typing", username: "bob", typing: true });
+  chat().push({ type: "presence.state", version: 1, online_count: 2, members: [] });
+  chat().push({ type: "chat.message", sender: "bob" });         // malformed
+  eq(calls, [["chat", "m1"]], "only bob's live message");
+});
+
+test("turning chat sounds off closes the notify socket; on reopens it", async () => {
+  const before = chat();
+  setPrefs({ chat: false });
+  eq(before.closedByClient, 1000, "closed by the page");
+  await sleep(1200);
+  eq(sockets("/ws/chat/?mode=notify").length, 1, "no reconnect while off");
+  setPrefs({ chat: true });
+  eq(sockets("/ws/chat/?mode=notify").length, 2, "reopened");
+  chat().open(); chat().push({ type: "connection.established", username: "alice", mode: "notify" });
+  setPrefs({ enabled: false });
+  check(chat().readyState === 3, "master mute also closes it");
+  setPrefs({ enabled: true });
+  eq(sockets("/ws/chat/?mode=notify").length, 3, "reopened after unmute");
+  chat().open(); chat().push({ type: "connection.established", username: "alice", mode: "notify" });
+});
+
+test("reconnect does not replay anything; 4003 stops the notify socket", async () => {
+  calls.length = 0;
+  chat().drop(1006);
+  await sleep(1300);
+  eq(sockets("/ws/chat/?mode=notify").length, 4, "reconnected after 1s");
+  chat().open(); chat().push({ type: "connection.established", username: "alice", mode: "notify" });
+  eq(calls, [], "no sounds from reconnecting");
+  chat().push(chatMsg("bob", "m1"));                            // the page de-duplicates through BankSounds
+  eq(calls, [["chat", "m1"]], "passes the same id; BankSounds drops it as a duplicate");
+  chat().drop(4003);
+  await sleep(2500);
+  eq(sockets("/ws/chat/?mode=notify").length, 4, "no reconnect after 4003");
+});
+
+test("banking socket reconnect replays nothing", async () => {
+  calls.length = 0;
+  bank().drop(1006);
+  await sleep(1300);
+  eq(sockets("/ws/notifications/").length, 2, "banking reconnected");
+  bank().open(); bank().push({ type: "connection.established" });
+  eq(calls, [], "silent");
+  bank().push(banking("banking.deposit.success", "e1"));       // same event again after reconnect
+  eq(calls, [], "already seen in this page");
+});
+
+test("logout closes the notify socket for good", async () => {
+  setPrefs({ chat: true });
+  document.getElementById("logout").dispatchEvent(new Event("submit", { cancelable: true }));
+  await sleep(1300);
+  eq(bank().closedByClient, 1000, "banking socket closed");
+  const notifySockets = sockets("/ws/chat/?mode=notify");
+  check(notifySockets.every((s) => s.readyState === 3), "notify socket closed");
+});
+
+(async () => {
+  const results = [];
+  for (const [name, fn] of Object.entries(tests)) {
+    try { await fn(); results.push({ name, ok: true }); }
+    catch (error) { results.push({ name, ok: false, error: String(error && error.stack || error) }); }
+  }
+  document.getElementById("results").textContent = "RESULTS:" + JSON.stringify(results);
+})();
+</script>
+</body>
+</html>

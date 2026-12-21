@@ -1,0 +1,43 @@
+{% extends "bank/base.html" %}
+{% load bank_extras %}
+{% block content %}
+<nav class="breadcrumb" aria-label="Breadcrumb">
+  <a class="link" href="{% url 'bank:transactions' %}"><svg class="icon icon-sm" aria-hidden="true"><use href="#i-arrow-left"></use></svg>Transaction History</a>
+</nav>
+
+<section class="card txn-detail" aria-labelledby="txn-title">
+  <div class="txn-detail-head">
+    <span class="icon-badge icon-badge-lg {% if txn.direction == 'in' %}is-success{% else %}is-warning{% endif %}"><svg class="icon" aria-hidden="true"><use href="#i-{{ txn.icon }}"></use></svg></span>
+    <div class="txn-detail-title">
+      <p class="eyebrow">{{ txn.type_label }}</p>
+      <h2 id="txn-title" class="mono">{{ txn.reference }}</h2>
+    </div>
+    <p class="txn-detail-amount txn-amount is-{{ txn.direction }}">{{ txn.sign }}{{ txn.amount|money }}</p>
+  </div>
+  <dl class="detail-list detail-list-3">
+    <div><dt>Transaction reference</dt><dd class="mono">{{ txn.reference }}</dd></div>
+    <div><dt>Transaction type</dt><dd>{{ txn.type_label }} <span class="muted small">({% if txn.direction == "in" %}money in{% else %}money out{% endif %})</span></dd></div>
+    <div><dt>Amount</dt><dd>{{ txn.amount|money }}</dd></div>
+    <div><dt>Account holder</dt><dd>{{ txn.account_name }}</dd></div>
+    <div><dt>Account number</dt><dd><a class="link-plain mono" href="{% url 'bank:account_detail' txn.account_id %}">{{ txn.account_number }}</a></dd></div>
+    <div><dt>Balance after transaction</dt><dd>{{ txn.balance_after|money }}</dd></div>
+    <div><dt>Timestamp</dt><dd><time datetime="{{ txn.created_at|date:'c' }}">{{ txn.created_at|date:"j M Y, H:i:s" }} {{ timezone_label }}</time></dd></div>
+    {% if is_transfer %}
+      <div class="detail-wide"><dt>Related transfer record</dt><dd data-related>
+        {% if related %}
+          <a class="link-plain mono" href="{% url 'bank:transaction_detail' related.pk %}">{{ related.reference }}</a>
+          · {{ related.type_label }} · <span class="mono">{{ related.account_number }}</span> {{ related.account_name }}
+          <span class="muted small">(balance after {{ related.balance_after|money }})</span>
+        {% else %}
+          <span class="muted">Not available — this record has no stored link to the other side of the transfer, so it is not guessed.</span>
+        {% endif %}
+      </dd></div>
+    {% endif %}
+  </dl>
+  <div class="quick-actions">
+    <a class="btn btn-secondary" href="{% url 'bank:transactions' %}?account={{ txn.account_id }}"><svg class="icon icon-sm" aria-hidden="true"><use href="#i-history"></use></svg>History for {{ txn.account_number }}</a>
+    <a class="btn btn-ghost" href="{% url 'bank:account_detail' txn.account_id %}">View account</a>
+  </div>
+  <p class="note small">Read-only. Transaction records are never edited or deleted; corrections are made with new transactions.</p>
+</section>
+{% endblock %}

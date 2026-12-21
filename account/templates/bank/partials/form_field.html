@@ -1,0 +1,6 @@
+<div class="field{% if field.errors %} has-error{% endif %}">
+  <label for="{{ field.id_for_label }}">{{ field.label }}</label>
+  {{ field }}
+  {% if hint %}<p class="field-hint" id="{{ field.id_for_label }}-hint">{{ hint }}</p>{% endif %}
+  {% if field.errors %}<p class="field-error" id="{{ field.id_for_label }}-error">{% for error in field.errors %}{{ error }}{% if not forloop.last %} {% endif %}{% endfor %}</p>{% endif %}
+</div>

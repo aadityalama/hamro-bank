@@ -1,0 +1,29 @@
+{% extends "bank/base.html" %}
+{% block content %}
+<section class="card upcoming-card">
+  <div class="empty-state">
+    <span class="icon-badge is-primary icon-badge-lg"><svg class="icon" aria-hidden="true"><use href="#i-clock"></use></svg></span>
+    <p class="eyebrow">Planned for Step {{ step }}</p>
+    <h2>{{ page_title }}</h2>
+    <p class="muted">{{ description }}</p>
+    <p class="muted small">This page is already protected (staff only); its features are built in Step {{ step }}.</p>
+    <a class="btn btn-secondary" href="{% url 'bank:overview' %}">Back to overview</a>
+  </div>
+</section>
+{% if labs %}
+<section class="card">
+  <h2 class="section-title">The six labs</h2>
+  <div class="lab-grid">
+    {% for lab in labs %}
+      <div class="lab-card">
+        <span class="icon-badge is-primary"><svg class="icon" aria-hidden="true"><use href="#i-{{ lab.icon }}"></use></svg></span>
+        <span class="lab-number">Lab {{ lab.number }}</span>
+        <strong>{{ lab.title }}</strong>
+        <span class="muted small">{{ lab.summary }}</span>
+        <code class="lab-source">{{ lab.source }}</code>
+      </div>
+    {% endfor %}
+  </div>
+</section>
+{% endif %}
+{% endblock %}
