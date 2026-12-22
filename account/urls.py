@@ -26,6 +26,8 @@ urlpatterns = [
     path("dashboard/notifications/", views.notifications, name="notifications"),
     path("api/dashboard/live/", views.live_snapshot, name="live_snapshot"),
     path("dashboard/labs/", views.upcoming_view("labs"), name="labs"),
+    # Step 14F.1: Redis Caching & Performance Lab (staff only, isolated data)
+    path("dashboard/labs/cache/", views.cache_lab_view, name="cache_lab"),
     # Single Room Chat history (staff-only JSON API)
     path("api/chat/history/", chat_views.chat_history, name="chat_history"),
     path("chat/", views.chat, name="chat"),

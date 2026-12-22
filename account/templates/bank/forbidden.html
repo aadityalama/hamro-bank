@@ -13,8 +13,8 @@
     <section class="card auth-card">
       <div class="empty-state">
         <span class="icon-badge is-error icon-badge-lg"><svg class="icon" aria-hidden="true"><use href="#i-lock"></use></svg></span>
-        <h1 class="h2">Staff access only</h1>
-        <p class="muted">You are signed in as <strong>{{ user.get_username }}</strong>, but this workspace is limited to active staff accounts.</p>
+        <h1 class="h2">{{ forbidden_title|default:"Staff access only" }}</h1>
+        <p class="muted">You are signed in as <strong>{{ user.get_username }}</strong>, but {% if forbidden_message %}{{ forbidden_message }}{% else %}this workspace is limited to active staff accounts.{% endif %}</p>
         <form method="post" action="{% url 'bank:logout' %}">
           {% csrf_token %}
           <button class="btn btn-primary" type="submit">Sign out</button>

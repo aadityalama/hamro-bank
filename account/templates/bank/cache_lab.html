@@ -1,0 +1,140 @@
+{% extends "bank/base.html" %}
+{% block content %}
+<section class="card cache-intro" aria-labelledby="cache-lab-title">
+  <div class="section-head">
+    <div>
+      <p class="eyebrow">Practical Lab 14F.1</p>
+      <h2 id="cache-lab-title">Redis Caching &amp; Performance Lab</h2>
+    </div>
+    <a class="link" href="{% url 'bank:labs' %}"><svg class="icon icon-sm" aria-hidden="true"><use href="#i-arrow-left"></use></svg> All labs</a>
+  </div>
+  <p class="muted">Compare a PostgreSQL report query with the same result served from Redis, and see when a cache goes wrong. All timings below are measured on this computer when you press a button.</p>
+  <p class="note small">Safe by design: the lab uses its own temporary PostgreSQL tables ({{ demo_rows }} generated rows) and its own cache keys. Real accounts, balances and transactions are never read from the cache or changed.</p>
+</section>
+
+<section class="cache-stats" aria-label="Cache lab measurements">
+  <article class="card stat-card" data-cache-metric="status">
+    <div class="stat-top"><span class="icon-badge {% if status.ok %}is-success{% else %}is-error{% endif %}"><svg class="icon" aria-hidden="true"><use href="#i-radio"></use></svg></span><span class="muted">Redis cache connection</span></div>
+    {% if status.ok %}
+      <p class="stat-value cache-ok">Connected</p>
+      <p class="muted small">{{ backend.kind }}{% if backend.db %} database {{ backend.db }}{% endif %} · prefix <code>{{ backend.prefix }}</code> · round trip {{ status.ms }} ms</p>
+    {% else %}
+      <p class="stat-value cache-bad">Unavailable</p>
+      <p class="muted small">{{ status.error }}. Every read falls back to PostgreSQL.</p>
+    {% endif %}
+  </article>
+  <article class="card stat-card" data-cache-metric="hits">
+    <div class="stat-top"><span class="icon-badge is-success"><svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg></span><span class="muted">Cache HITs</span></div>
+    <p class="stat-value">{{ stats.hits }}</p><p class="muted small">Answered by Redis, 0 database queries</p>
+  </article>
+  <article class="card stat-card" data-cache-metric="misses">
+    <div class="stat-top"><span class="icon-badge is-warning"><svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg></span><span class="muted">Cache MISSes</span></div>
+    <p class="stat-value">{{ stats.misses }}</p><p class="muted small">Not cached: read from PostgreSQL, then stored{% if stats.fallbacks %} · {{ stats.fallbacks }} fallback{{ stats.fallbacks|pluralize }}{% endif %}</p>
+  </article>
+  <article class="card stat-card" data-cache-metric="hit-rate">
+    <div class="stat-top"><span class="icon-badge is-primary"><svg class="icon" aria-hidden="true"><use href="#i-function"></use></svg></span><span class="muted">Cache hit rate</span></div>
+    <p class="stat-value">{% if hit_rate is not None %}{{ hit_rate }}%{% else %}—{% endif %}</p><p class="muted small">HITs ÷ (HITs + MISSes)</p>
+  </article>
+  <article class="card stat-card" data-cache-metric="pg">
+    <div class="stat-top"><span class="icon-badge"><svg class="icon" aria-hidden="true"><use href="#i-layers"></use></svg></span><span class="muted">PostgreSQL query time</span></div>
+    <p class="stat-value">{% if stats.pg_ms is not None %}{{ stats.pg_ms }} ms{% else %}—{% endif %}</p><p class="muted small">Last measured report query</p>
+  </article>
+  <article class="card stat-card" data-cache-metric="redis">
+    <div class="stat-top"><span class="icon-badge"><svg class="icon" aria-hidden="true"><use href="#i-zap"></use></svg></span><span class="muted">Redis query time</span></div>
+    <p class="stat-value">{% if stats.redis_ms is not None %}{{ stats.redis_ms }} ms{% else %}—{% endif %}</p><p class="muted small">Last measured cache HIT</p>
+  </article>
+  <article class="card stat-card" data-cache-metric="speedup">
+    <div class="stat-top"><span class="icon-badge is-success"><svg class="icon" aria-hidden="true"><use href="#i-arrow-right"></use></svg></span><span class="muted">Speed improvement</span></div>
+    <p class="stat-value">{% if stats.speedup %}{{ stats.speedup }}x{% else %}—{% endif %}</p><p class="muted small">{% if stats.speedup %}From the last comparison (medians){% else %}Press “Compare performance”{% endif %}</p>
+  </article>
+  <article class="card stat-card" data-cache-metric="ttl">
+    <div class="stat-top"><span class="icon-badge is-primary"><svg class="icon" aria-hidden="true"><use href="#i-clock"></use></svg></span><span class="muted">Cache TTL</span></div>
+    <p class="stat-value">{{ ttl }} s</p><p class="muted small">Time to live of the cached report (CACHE_LAB_TTL)</p>
+  </article>
+  <article class="card stat-card" data-cache-metric="expiry">
+    <div class="stat-top"><span class="icon-badge is-warning"><svg class="icon" aria-hidden="true"><use href="#i-clock"></use></svg></span><span class="muted">Expiration status</span></div>
+    {% if expiry.state == "cached" %}
+      <p class="stat-value">{{ expiry.remaining }} s left</p><p class="muted small">Report cached at {{ expiry.cached_at|time:"H:i:s" }} UTC</p>
+    {% elif expiry.state == "empty" %}
+      <p class="stat-value">Not cached</p><p class="muted small">Expired, cleared or never stored. The next cached read is a MISS.</p>
+    {% else %}
+      <p class="stat-value">Unknown</p><p class="muted small">Redis is unavailable ({{ expiry.error }}).</p>
+    {% endif %}
+  </article>
+</section>
+
+<section class="card" aria-labelledby="lab-controls-title">
+  <h2 class="section-title" id="lab-controls-title">Run the practical</h2>
+  <form method="post" class="cache-controls" data-cache-form>
+    {% csrf_token %}
+    <fieldset class="cache-group">
+      <legend>Performance</legend>
+      <button class="btn btn-secondary" name="action" value="without_cache">Run without cache</button>
+      <button class="btn btn-primary" name="action" value="with_cache">Run with cache</button>
+      <button class="btn btn-secondary" name="action" value="compare">Compare performance</button>
+    </fieldset>
+    <fieldset class="cache-group">
+      <legend>Correctness demos</legend>
+      <button class="btn btn-secondary" name="action" value="expiration">Test cache expiration</button>
+      <button class="btn btn-secondary" name="action" value="invalidation">Test cache invalidation</button>
+      <button class="btn btn-secondary" name="action" value="rollback">Test transaction rollback</button>
+      <button class="btn btn-secondary" name="action" value="failure">Simulate Redis failure</button>
+    </fieldset>
+    <fieldset class="cache-group">
+      <legend>Housekeeping</legend>
+      <button class="btn btn-ghost" name="action" value="clear">Clear lab cache</button>
+      <button class="btn btn-ghost" name="action" value="reset">Reset lab statistics</button>
+    </fieldset>
+  </form>
+  <p class="muted small">“Compare performance” runs the report {{ compare_runs }} times on each side and shows the medians. “Test cache expiration” waits about {{ expiry_ttl }} seconds on purpose.</p>
+</section>
+
+<section class="card" id="lab-result" aria-labelledby="lab-result-title" tabindex="-1">
+  <h2 class="section-title" id="lab-result-title">{% if result %}Result: {{ result.title }}{% else %}Result{% endif %}</h2>
+  {% if result %}
+    <div class="alert {% if result.passed is False %}alert-warning{% else %}alert-success{% endif %}" role="status">
+      <svg class="icon" aria-hidden="true"><use href="#i-{% if result.passed is False %}alert{% else %}check{% endif %}"></use></svg>
+      <span>{{ result.summary }}</span>
+    </div>
+    {% if result.setup_ms %}<p class="muted small">Building the temporary demo data took {{ result.setup_ms }} ms. It is not included in the query time.</p>{% endif %}
+    {% if result.steps %}
+      <div class="table-scroll">
+        <table class="history-table cache-table">
+          <thead><tr><th scope="col">Step</th><th scope="col">Result</th><th scope="col">Value returned</th><th scope="col">PostgreSQL value</th><th scope="col" class="num">Redis</th><th scope="col" class="num">PostgreSQL</th><th scope="col" class="num">DB queries</th></tr></thead>
+          <tbody>
+            {% for step in result.steps %}
+              <tr>
+                <td class="cache-step">{{ step.label }}</td>
+                <td class="cache-outcome"><span class="cache-badge is-{{ step.outcome|lower }}">{{ step.outcome }}</span>{% if step.stale %} <span class="cache-badge is-stale">STALE</span>{% endif %}{% if step.error %}<span class="muted small cache-error">{{ step.error }}</span>{% endif %}</td>
+                <td class="num" data-label="Value returned">{{ step.value }}</td>
+                <td class="num" data-label="PostgreSQL value">{{ step.db_value }}</td>
+                <td class="num" data-label="Redis">{% if step.redis_ms is not None %}{{ step.redis_ms }} ms{% else %}—{% endif %}</td>
+                <td class="num" data-label="PostgreSQL">{% if step.pg_ms is not None %}{{ step.pg_ms }} ms{% else %}—{% endif %}</td>
+                <td class="num" data-label="DB queries">{{ step.queries }}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% endif %}
+  {% else %}
+    <p class="muted">Press a button above. Each run shows every step, where the value came from and how long it took.</p>
+  {% endif %}
+</section>
+
+<section class="card" aria-labelledby="cache-learn-title">
+  <h2 class="section-title" id="cache-learn-title">What each demo teaches</h2>
+  <div class="cache-learn">
+    <details><summary>1. Cache HIT and cache MISS</summary><p>A HIT means the value was already in Redis, so no database query ran. A MISS means it was not there, so PostgreSQL computed it. Press “Run with cache” twice: first a MISS, then a HIT.</p></details>
+    <details><summary>2. The cache-aside pattern</summary><p>The application checks the cache first. On a MISS it reads PostgreSQL and stores the answer in Redis with a TTL. Redis never talks to PostgreSQL itself: <code>value = cache.get(key)</code>, and if it is missing, <code>value = query(); cache.set(key, value, ttl)</code>.</p></details>
+    <details><summary>3. Time to live (TTL)</summary><p>Every cached value is stored with an expiry time (here {{ ttl }} seconds for the report). Redis deletes it automatically when the time runs out, so a cache can never stay wrong forever.</p></details>
+    <details><summary>4. Cache expiration</summary><p>“Test cache expiration” stores a value for {{ expiry_ttl }} seconds and reads it three times: MISS, HIT, then MISS again after waiting, because Redis has removed it.</p></details>
+    <details><summary>5. Stale cached data</summary><p>If PostgreSQL changes but the cache is not told, the cache keeps returning the old value until the TTL ends. The invalidation demo shows a STALE read: Redis says 1,000.00 while PostgreSQL holds 1,250.00.</p></details>
+    <details><summary>6. Invalidation after a successful commit</summary><p>After changing data, delete the cached copy, but only once the change is really saved: <code>transaction.on_commit(lambda: cache.delete(key))</code>. The next read is a MISS that loads the new value.</p></details>
+    <details><summary>7. Cache behaviour after a rollback</summary><p>If the transaction rolls back, <code>on_commit</code> callbacks never run, so the cache keeps the correct value. Writing the cache inside the transaction is the mistake: after a rollback Redis holds a value that never existed in PostgreSQL.</p></details>
+    <details><summary>8. Redis failure and PostgreSQL fallback</summary><p>A cache is an optimisation, not the source of truth. When Redis cannot be reached, the lab catches the error after a short timeout and reads PostgreSQL instead, so the page still shows the correct value, only slower.</p></details>
+    <details><summary>9. Query count and response time</summary><p>Each table row shows how many database queries ran and how long PostgreSQL and Redis took. A HIT costs 0 queries. The real gain depends on how expensive the query is and on the network: on a single computer both are fast.</p></details>
+  </div>
+  <p class="note small">Banking rule kept in this project: deposits, withdrawals and transfers always lock and read the balance in PostgreSQL. Cached values are never used to approve money, and logins and staff permissions are never cached.</p>
+</section>
+{% endblock %}

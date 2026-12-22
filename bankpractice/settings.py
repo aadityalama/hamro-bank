@@ -147,6 +147,43 @@ else:
     raise ValueError(f"Unknown CHANNEL_LAYER_BACKEND {CHANNEL_LAYER_BACKEND!r}. Use 'redis' or 'memory'.")
 
 
+# Cache (Step 14F.1, Redis Caching Lab). Django's built-in RedisCache on its OWN Redis database
+# (1 by default), separate from the WebSocket channel layer above (database 0 in REDIS_URL).
+# Every key starts with CACHE_KEY_PREFIX. Only the caching lab uses this cache: banking
+# operations, balances shown on the dashboard, logins and permissions always come from PostgreSQL.
+# CACHE_BACKEND=memory uses process-local memory instead (no Redis needed, one process only).
+CACHE_BACKEND = os.environ.get('CACHE_BACKEND', 'redis').lower()
+CACHE_REDIS_URL = os.environ.get('CACHE_REDIS_URL', 'redis://127.0.0.1:6379/1')
+CACHE_KEY_PREFIX = os.environ.get('CACHE_KEY_PREFIX', 'hamro_bank:cache')
+CACHE_LAB_TTL = int(os.environ.get('CACHE_LAB_TTL', '60'))            # seconds
+CACHE_SOCKET_TIMEOUT = float(os.environ.get('CACHE_SOCKET_TIMEOUT', '0.5'))  # seconds: a dead Redis fails fast
+
+if CACHE_BACKEND == 'redis':
+    if CACHE_REDIS_URL.rstrip('/') == REDIS_URL.rstrip('/'):
+        raise ImproperlyConfigured('CACHE_REDIS_URL must use a different Redis database from REDIS_URL '
+                                   '(for example redis://127.0.0.1:6379/1).')
+    CACHES = {
+        'default': {
+            'BACKEND': 'django.core.cache.backends.redis.RedisCache',
+            'LOCATION': CACHE_REDIS_URL,
+            'KEY_PREFIX': CACHE_KEY_PREFIX,
+            'TIMEOUT': CACHE_LAB_TTL,
+            'OPTIONS': {'socket_connect_timeout': CACHE_SOCKET_TIMEOUT, 'socket_timeout': CACHE_SOCKET_TIMEOUT},
+        },
+    }
+elif CACHE_BACKEND == 'memory':
+    CACHES = {
+        'default': {
+            'BACKEND': 'django.core.cache.backends.locmem.LocMemCache',
+            'LOCATION': 'hamro-bank-cache-lab',
+            'KEY_PREFIX': CACHE_KEY_PREFIX,
+            'TIMEOUT': CACHE_LAB_TTL,
+        },
+    }
+else:
+    raise ValueError(f"Unknown CACHE_BACKEND {CACHE_BACKEND!r}. Use 'redis' or 'memory'.")
+
+
 # Database
 # https://docs.djangoproject.com/en/6.1/ref/settings/#databases
 

@@ -33,12 +33,14 @@ A Django classroom project about keeping money correct when many things happen a
 | Notification sounds | A different short tone per event, with volume and on/off settings |
 | Staff login | Dashboard for staff users only, plus Django Admin |
 | Classroom demos | Terminal commands that show each concept on temporary data |
+| Redis Caching Lab | Interactive page with measured PostgreSQL and Redis timings, cache HIT and MISS, TTL, invalidation, rollback and Redis failure |
 
 ### Pending
 
 | Area | Status |
 |---|---|
-| Practical Labs page | Not built yet. The menu item opens a placeholder; use the [terminal demos](#classroom-demos) instead |
+| Practical Labs 1 to 6 | Not built as pages yet. The Practical Labs page lists them; use the [terminal demos](#classroom-demos) instead |
+| Caching the banking dashboard | Not done on purpose. Only the Redis Caching Lab uses the cache |
 | Security review | Planned: production settings, stricter login protection |
 | Token (JWT) login | Not included. The project uses Django's session login |
 
@@ -48,7 +50,7 @@ A Django classroom project about keeping money correct when many things happen a
 |---|---|
 | Python 3.14, Django 6.1 | Web application (Django 6.1 needs Python 3.12 or newer) |
 | PostgreSQL 18 | Main database, needed for real row locking |
-| Redis 8 | Passes live events between processes |
+| Redis 8 | Database 0: live events between processes. Database 1: the cache for the caching lab |
 | Django Channels, Daphne | WebSockets and the development server |
 | HTML, CSS, plain JavaScript | Dashboard, with no front-end framework |
 
@@ -67,6 +69,7 @@ hamro-bank/
     ├── services.py         Deposit, withdraw, transfer: the only code that moves dashboard money
     ├── operations.py       Form tokens, idempotency keys, receipts
     ├── race_lab.py         A deliberately unsafe withdrawal, for teaching
+    ├── cache_lab.py        Redis Caching Lab (temporary demo data, lab cache keys only)
     ├── f_expression_lab.py F expression examples
     ├── notifications.py    Builds and sends live banking events
     ├── consumers.py        Banking WebSocket
@@ -128,6 +131,9 @@ Open `.env`, paste the generated text as `DJANGO_SECRET_KEY`, and fill in the da
 | `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_HOST`, `DB_PORT` | PostgreSQL connection |
 | `CHANNEL_LAYER_BACKEND` | `redis`, or `memory` to run without Redis in a single process |
 | `REDIS_URL`, `CHANNELS_REDIS_PREFIX` | Redis address and the prefix for this project's keys |
+| `CACHE_BACKEND` | `redis` (Django's built-in Redis cache), or `memory` to run the caching lab without Redis |
+| `CACHE_REDIS_URL`, `CACHE_KEY_PREFIX` | The cache's own Redis database (must differ from `REDIS_URL`) and key prefix |
+| `CACHE_LAB_TTL`, `CACHE_SOCKET_TIMEOUT` | How long a cached value lives, and how quickly an unreachable Redis gives up (seconds) |
 
 ### 5. Create the tables, a login and sample accounts
 
@@ -211,6 +217,45 @@ All staff share one room. Messages are saved in PostgreSQL before they are sent 
 
 The browser generates the tones, so there are no audio files. With several tabs open, each event is played once. Browsers block sound until you click or type in a page, so a freshly opened tab stays silent until then.
 
+### Redis caching
+
+Open **Practical Labs → Redis Caching & Performance** (`/dashboard/labs/cache/`). Only **active superusers** can see the link, open the page or run its actions; other staff get a 403 page. The lab uses the *cache-aside* pattern:
+
+```python
+value = cache.get(key)               # HIT: no database query
+if value is None:                    # MISS
+    value = run_query()              # PostgreSQL stays the source of truth
+    cache.set(key, value, timeout=ttl)
+```
+
+| Button | What you see |
+|---|---|
+| Run without cache / Run with cache | The same report from PostgreSQL, or from Redis on a HIT |
+| Compare performance | Medians of 5 runs each, and the measured speed improvement |
+| Test cache expiration | MISS, HIT, then MISS again after the TTL runs out |
+| Test cache invalidation | A stale value, then a fresh one after `transaction.on_commit(lambda: cache.delete(key))` |
+| Test transaction rollback | The cache stays correct when invalidation waits for COMMIT; writing the cache inside the transaction leaves a value that never existed |
+| Simulate Redis failure | The read falls back to PostgreSQL and still returns the right value |
+| Clear lab cache / Reset lab statistics | Deletes only your lab keys; resets your counters |
+
+**Safety rules:**
+- The lab's data lives in PostgreSQL *temporary* tables that disappear after each request, so real accounts and transactions are never touched.
+- Cache keys start with `hamro_bank:cache`, are separate for each staff member, and always expire.
+- The lab never runs `FLUSHDB` or `FLUSHALL`.
+- Deposits, withdrawals, transfers, logins and permissions never use the cache.
+
+On one computer, Redis answers in well under a millisecond, so the speed-up mostly reflects how expensive the report query is. The numbers will differ on other machines.
+
+**Verified results (manual test, Firefox on macOS, 22 December 2026).** All 9 lab buttons were checked by hand and worked as described. "Compare performance" measured:
+
+| Measurement | Result |
+|---|---|
+| PostgreSQL median (report query, 5 runs) | 153.574 ms |
+| Redis median (cache HIT, 5 runs) | 0.378 ms |
+| Speed improvement | about 406.3x |
+
+These are the figures from one run on the development computer. Each run measures again, so your numbers will differ.
+
 ## Classroom demos
 
 Each command uses its own temporary data and removes it afterwards.
@@ -234,7 +279,7 @@ python manage.py check
 python manage.py test --noinput
 ```
 
-The suite has 354 tests. PostgreSQL and Redis must be running. Tests use a separate temporary database and their own Redis keys, so your data is not touched. The JavaScript tests need Google Chrome and are skipped if it is not installed.
+The suite has 384 tests. PostgreSQL and Redis must be running. Tests use a separate temporary database and their own Redis keys, so your data is not touched. The JavaScript tests need Google Chrome and are skipped if it is not installed.
 
 ## Limitations
 
@@ -245,3 +290,4 @@ The suite has 354 tests. PostgreSQL and Redis must be running. Tests use a separ
 - Live notifications are best-effort and kept only in the browser tab. Transaction History is the permanent record.
 - SQLite can show the pages, but it does not support the row locking this project teaches.
 - `race_lab.py` contains unsafe code on purpose. Never use it as an example of how to move money.
+- The caching lab measures one computer with Redis and PostgreSQL on the same machine; real networks add latency to both. The lab's statistics are kept per staff session, not shared.

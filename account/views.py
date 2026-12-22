@@ -20,6 +20,7 @@ from django.urls import reverse
 from django.utils import timezone
 from django.views.decorators.cache import never_cache
 
+from . import cache_lab as lab
 from . import dashboard, history, operations, services
 from .consumers import is_allowed_user
 from .forms import DepositForm, StaffAuthenticationForm, TransferForm, WithdrawalForm
@@ -38,6 +39,22 @@ def staff_required(view):
             return redirect_to_login(request.get_full_path())
         if not is_allowed_user(request.user):
             return render(request, "bank/forbidden.html", status=403)
+        return view(request, *args, **kwargs)
+    return wrapper
+
+
+def superuser_required(view):
+    """Staff pages that only ACTIVE SUPERUSERS may open or post to (Step 14F.1 Redis Caching Lab).
+    Runs after staff_required, so anonymous users go to the login page and non-staff see the 403 page.
+    The check reads the user from the database on every request: removing superuser status takes effect at once."""
+    @staff_required
+    @wraps(view)
+    def wrapper(request, *args, **kwargs):
+        if not (request.user.is_active and request.user.is_superuser):
+            return render(request, "bank/forbidden.html", {
+                "forbidden_title": "Superuser access only",
+                "forbidden_message": "the Redis Caching Lab is limited to active superuser accounts.",
+            }, status=403)
         return view(request, *args, **kwargs)
     return wrapper
 
@@ -377,3 +394,40 @@ def live_snapshot(request):
     if data is None:
         return _api_error(404, "Account not found.")
     return JsonResponse(data)
+
+
+# ---------------------------------------------------------------------------
+# Step 14F.1: Redis Caching & Performance Lab (isolated demo data, lab cache keys only)
+# ---------------------------------------------------------------------------
+
+LAB_STATS_KEY = "cache_lab_stats"
+LAB_RESULT_KEY = "cache_lab_result"
+
+
+@superuser_required
+def cache_lab_view(request):
+    if request.method == "POST":
+        action = request.POST.get("action", "")
+        if action not in lab.ACTIONS:
+            return render(request, "bank/forbidden.html", status=400)
+        stats = {**lab.empty_stats(), **request.session.get(LAB_STATS_KEY, {})}
+        if action == "reset":
+            stats = lab.empty_stats()
+            result = {"action": "reset", "title": "Reset lab statistics", "steps": [],
+                      "summary": "Your HIT and MISS counts and measured times were reset. Cached lab data was kept."}
+        else:
+            result = lab.run(action, request.user.pk)
+            stats = lab.update_stats(stats, result)
+        request.session[LAB_STATS_KEY] = stats
+        request.session[LAB_RESULT_KEY] = result
+        return HttpResponseRedirect(reverse("bank:cache_lab") + "#lab-result")  # POST-Redirect-GET
+    if request.method not in ("GET", "HEAD"):
+        return HttpResponseNotAllowed(["GET", "POST"])
+    keys = lab.LabKeys(request.user.pk)
+    cache = lab.lab_cache()
+    stats = {**lab.empty_stats(), **request.session.get(LAB_STATS_KEY, {})}
+    return page(request, "bank/cache_lab.html", "labs", "Redis Caching Lab",
+                status=lab.connection_status(cache, keys), expiry=lab.expiration_status(cache, keys),
+                backend=lab.backend_description(), ttl=lab.lab_ttl(), stats=stats, hit_rate=lab.hit_rate(stats),
+                result=request.session.get(LAB_RESULT_KEY), demo_rows=lab.DEMO_ROWS,
+                expiry_ttl=lab.EXPIRY_DEMO_TTL, compare_runs=lab.COMPARE_RUNS)

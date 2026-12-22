@@ -5432,3 +5432,437 @@ class LiveResponsiveLayoutTests(LiveDataMixin, TestCase):
                 if item["page"] == "notifications":
                     self.assertEqual(item["feedItems"], 3)
                     self.assertGreaterEqual(item["minFeedText"], 200, item)
+
+
+# ---------------------------------------------------------------------------
+# Step 14F.1: Redis Caching & Performance Lab
+#
+# The cache runs under this test run's own prefix (bankpractice/test_runner.TEST_CACHE_PREFIX),
+# demo data lives in PostgreSQL temporary tables, and banking data is checked after every test.
+# ---------------------------------------------------------------------------
+
+import statistics
+
+import redis as redis_py
+from django.core.cache import caches
+from django.core.cache.backends.redis import RedisCache
+
+from . import cache_lab
+from bankpractice.test_runner import TEST_CACHE_PREFIX
+
+CACHE_LAB_PY = ACCOUNT_DIR / "cache_lab.py"
+
+
+def uses_redis_cache():
+    return settings.CACHES["default"]["BACKEND"] == "django.core.cache.backends.redis.RedisCache"
+
+
+def raw_cache_client():
+    return redis_py.Redis.from_url(settings.CACHES["default"]["LOCATION"])
+
+
+class CacheLabDataMixin(BankingPageMixin):
+    """Real banking rows in the test database, and a check that the lab never changes them."""
+
+    def setUp(self):
+        self.make_accounts()
+        services.deposit(self.a.pk, Decimal("10.00"))
+        services.transfer(self.a.pk, self.b.pk, Decimal("5.00"))
+        # The lab is for active superusers only (the tests below also check ordinary staff are refused).
+        self.staff = get_user_model().objects.create_user("cache_admin", password=None, is_staff=True, is_superuser=True)
+        self.banking_before = self.banking_snapshot()
+
+    def tearDown(self):
+        self.assertEqual(self.banking_snapshot(), self.banking_before, "the cache lab changed banking data")
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT count(*) FROM information_schema.tables WHERE table_name LIKE 'cache_lab%%' "
+                           "AND table_schema NOT LIKE 'pg_temp%%'")
+            self.assertEqual(cursor.fetchone()[0], 0, "demo tables must be temporary")
+        super().tearDown()
+
+    def banking_snapshot(self):
+        return (sorted(Account.objects.values_list("account_number", "balance")),
+                sorted(Transaction.objects.values_list("pk", "transaction_type", "amount", "balance_after")),
+                IdempotencyRecord.objects.count())
+
+    def keys(self, user=None):
+        return cache_lab.LabKeys((user or self.staff).pk)
+
+
+class CacheLabConfigTests(TestCase):
+    def test_cache_is_redis_database_1_with_its_own_prefix_and_channel_layer_stays_on_0(self):
+        cfg = settings.CACHES["default"]
+        if uses_redis_cache():
+            self.assertTrue(cfg["LOCATION"].endswith("/1"), cfg["LOCATION"])
+            self.assertEqual(cfg["OPTIONS"]["socket_connect_timeout"], settings.CACHE_SOCKET_TIMEOUT)
+        self.assertTrue(settings.REDIS_URL.endswith("/0"))
+        if uses_redis_layer():
+            self.assertEqual(settings.CHANNEL_LAYERS["default"]["CONFIG"]["hosts"][0]["address"], settings.REDIS_URL)
+        self.assertEqual(settings.CACHE_KEY_PREFIX, os.environ.get("CACHE_KEY_PREFIX", "hamro_bank:cache"))
+        self.assertEqual(cfg["KEY_PREFIX"], TEST_CACHE_PREFIX)          # tests never use the real prefix
+        self.assertTrue(TEST_CACHE_PREFIX.startswith("hamro_bank:test:"))
+
+    def test_same_redis_database_for_cache_and_channels_is_refused(self):
+        env = {**os.environ, "CACHE_BACKEND": "redis", "REDIS_URL": "redis://127.0.0.1:6379/0",
+               "CACHE_REDIS_URL": "redis://127.0.0.1:6379/0"}
+        done = subprocess.run([sys.executable, "manage.py", "check"], cwd=settings.BASE_DIR, env=env,
+                              capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("CACHE_REDIS_URL must use a different Redis database", done.stderr)
+
+    def test_env_example_documents_the_cache_with_placeholders_only(self):
+        example = (settings.BASE_DIR / ".env.example").read_text()
+        for line in ("CACHE_BACKEND=redis", "CACHE_REDIS_URL=redis://127.0.0.1:6379/1",
+                     "CACHE_KEY_PREFIX=hamro_bank:cache", "CACHE_LAB_TTL=60"):
+            self.assertIn(line, example)
+        self.assertIn("DB_PASSWORD=<your-database-password>", example)
+
+    def test_lab_never_flushes_redis_and_banking_code_never_uses_the_cache(self):
+        import ast
+        calls = {node.func.attr.lower() for node in ast.walk(ast.parse(CACHE_LAB_PY.read_text()))
+                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)}
+        self.assertFalse(calls & {"clear", "flushdb", "flushall", "keys", "delete_pattern", "execute_command"}, calls)
+        self.assertIn("delete", calls)                      # it deletes named keys only
+        for module in ("services.py", "consumers.py", "dashboard.py", "operations.py", "forms.py", "chat_consumers.py"):
+            self.assertNotIn("django.core.cache import", (ACCOUNT_DIR / module).read_text(), module)
+
+
+@skipUnless(uses_redis_cache(), "Cache lab tests need CACHE_BACKEND=redis and a running Redis.")
+@skipUnless(connection.vendor == "postgresql", "Cache lab tests need PostgreSQL temporary tables.")
+class CacheLabLogicTests(CacheLabDataMixin, TransactionTestCase):
+    def setUp(self):
+        super().setUp()
+        self.cache = caches["default"]
+        self.cache.delete_many(list(self.keys().all()))
+
+    def test_cache_aside_miss_then_hit_with_real_measurements(self):
+        first = cache_lab.read_report(self.cache, self.keys())
+        second = cache_lab.read_report(self.cache, self.keys())
+        self.assertEqual((first["outcome"], second["outcome"]), ("MISS", "HIT"))
+        self.assertEqual(first["queries"], 1)                  # the report query
+        self.assertEqual(second["queries"], 0)                 # a HIT runs no database query
+        self.assertGreater(first["pg_ms"], 0)
+        self.assertGreater(second["redis_ms"], 0)
+        self.assertIsNone(second["pg_ms"])
+        self.assertEqual(first["value"], "25 branches")
+        direct = cache_lab.read_report(self.cache, self.keys(), use_cache=False)
+        self.assertEqual((direct["outcome"], direct["queries"], direct["redis_ms"]), ("DATABASE", 1, None))
+
+    def test_ttl_expiration(self):
+        result = cache_lab.run("expiration", self.staff.pk)
+        self.assertTrue(result["passed"], result)
+        self.assertEqual([s["outcome"] for s in result["steps"]], ["MISS", "HIT", "MISS"])
+        # The normal report is stored with the configured TTL, enforced by Redis itself.
+        cache_lab.read_report(self.cache, self.keys())
+        ttl = raw_cache_client().ttl(self.cache.make_key(self.keys().report))
+        self.assertTrue(0 < ttl <= settings.CACHE_LAB_TTL, ttl)
+
+    def test_stale_data_then_invalidation_after_commit(self):
+        result = cache_lab.run("invalidation", self.staff.pk)
+        self.assertTrue(result["passed"], result)
+        rows = [(s["outcome"], s["value"], s["db_value"], s["stale"]) for s in result["steps"]]
+        self.assertEqual(rows, [("MISS", "1000.00", "1000.00", False), ("HIT", "1000.00", "1000.00", False),
+                                ("HIT", "1000.00", "1250.00", True), ("MISS", "1500.00", "1500.00", False)])
+
+    def test_rollback_keeps_the_cache_correct_and_shows_the_wrong_way(self):
+        result = cache_lab.run("rollback", self.staff.pk)
+        self.assertTrue(result["passed"], result)
+        rows = [(s["outcome"], s["value"], s["db_value"], s["stale"]) for s in result["steps"]]
+        self.assertEqual(rows, [("MISS", "1000.00", "1000.00", False), ("HIT", "1000.00", "1000.00", False),
+                                ("HIT", "9999.00", "1000.00", True)])
+        self.assertIsNone(self.cache.get(self.keys().balance))    # the phantom value was removed
+
+    def test_simulated_redis_failure_falls_back_to_postgresql(self):
+        with self.assertLogs("account.cache_lab", "WARNING") as logs:
+            result = cache_lab.run("failure", self.staff.pk)
+        self.assertIn("using PostgreSQL", logs.output[0])
+        self.assertTrue(result["passed"], result)
+        step = result["steps"][0]
+        self.assertEqual((step["outcome"], step["value"], step["queries"]), ("FALLBACK", "1000.00", 1))
+        self.assertIn("Error", step["error"])
+        self.assertLess(step["redis_ms"], 2000)                     # fails fast (short socket timeout)
+
+    def test_real_cache_down_every_action_still_answers_from_postgresql(self):
+        broken = RedisCache(cache_lab.UNREACHABLE_REDIS, {"OPTIONS": {"socket_connect_timeout": 0.2, "socket_timeout": 0.2}})
+        with mock.patch.object(cache_lab, "lab_cache", return_value=broken), self.assertLogs("account.cache_lab", "WARNING"):
+            for action in ("without_cache", "with_cache", "compare", "clear", "invalidation", "rollback"):
+                result = cache_lab.run(action, self.staff.pk)
+                self.assertNotIn("HIT", [s["outcome"] for s in result["steps"]], action)
+            self.assertEqual(cache_lab.run("with_cache", self.staff.pk)["steps"][0]["outcome"], "FALLBACK")
+            self.assertIsNone(cache_lab.compare(broken, self.keys()).get("speedup"))  # nothing fabricated
+            self.assertFalse(cache_lab.connection_status(broken, self.keys())["ok"])
+            self.assertEqual(cache_lab.expiration_status(broken, self.keys())["state"], "unknown")
+        broken.close()
+
+    def test_compare_reports_medians_of_real_runs(self):
+        result = cache_lab.compare(self.cache, self.keys())
+        without = [s for s in result["steps"] if s["outcome"] == "DATABASE"]
+        hits = [s for s in result["steps"] if s["outcome"] == "HIT"]
+        self.assertEqual((len(without), len(hits)), (cache_lab.COMPARE_RUNS, cache_lab.COMPARE_RUNS))
+        self.assertEqual(result["steps"][cache_lab.COMPARE_RUNS]["outcome"], "MISS")  # starts cold
+        self.assertEqual(result["pg_ms"], round(statistics.median(s["pg_ms"] for s in without), 3))
+        self.assertEqual(result["redis_ms"], round(statistics.median(s["redis_ms"] for s in hits), 3))
+        self.assertEqual(result["speedup"], round(result["pg_ms"] / result["redis_ms"], 1))
+        self.assertTrue(all(s["queries"] == 1 for s in without) and all(s["queries"] == 0 for s in hits))
+
+    def test_clear_deletes_only_this_users_lab_keys(self):
+        other_user = self.make_staff("cache_other")
+        client = raw_cache_client()
+        unrelated = self.cache.make_key("not-the-lab")
+        channel_key = f"{TEST_CHANNEL_PREFIX}:cache-lab-isolation"
+        channel_client = redis_py.Redis.from_url(settings.REDIS_URL)
+        try:
+            self.cache.set("not-the-lab", "keep", 60)
+            channel_client.set(channel_key, "keep", ex=60)            # channel-layer database (0)
+            cache_lab.read_report(self.cache, self.keys(other_user))
+            cache_lab.read_report(self.cache, self.keys())
+            cache_lab.connection_status(self.cache, self.keys())
+            lab_keys = [k.decode() for k in client.scan_iter(match=f"{TEST_CACHE_PREFIX}:*lab:cache:*")]
+            self.assertTrue(lab_keys)
+            for key in lab_keys:
+                # -1 would mean "never expires". (A key from an earlier test may be about to expire:
+                # TTL 0 = under a second left, -2 = already gone. Both are fine.)
+                self.assertNotEqual(client.ttl(key), -1, f"{key} must expire")
+            result = cache_lab.clear(self.cache, self.keys())
+            self.assertIn("Deleted 2 lab key(s)", result["summary"])           # report + ping
+            self.assertIsNone(self.cache.get(self.keys().report))
+            self.assertIsNotNone(self.cache.get(self.keys(other_user).report))  # another staff member's key
+            self.assertEqual(self.cache.get("not-the-lab"), "keep")
+            self.assertEqual(channel_client.get(channel_key), b"keep")
+            self.assertTrue(client.exists(unrelated))
+            self.assertTrue(self.keys().report.startswith(f"lab:cache:u{self.staff.pk}:"))
+            self.assertTrue(self.cache.make_key(self.keys().report).startswith(TEST_CACHE_PREFIX + ":"))
+        finally:
+            channel_client.delete(channel_key)
+            channel_client.close()
+            client.close()
+
+
+@skipUnless(uses_redis_cache(), "Cache lab tests need CACHE_BACKEND=redis and a running Redis.")
+@skipUnless(connection.vendor == "postgresql", "Cache lab tests need PostgreSQL temporary tables.")
+class CacheLabViewTests(CacheLabDataMixin, TransactionTestCase):
+    url = "/dashboard/labs/cache/"
+
+    def test_url(self):
+        self.assertEqual(reverse("bank:cache_lab"), self.url)
+
+    def test_login_required(self):
+        self.assertRedirects(self.client.get(self.url), f"{reverse('bank:login')}?next={self.url}",
+                             fetch_redirect_response=False)
+        response = self.client.post(self.url, {"action": "with_cache"})
+        self.assertEqual(response.status_code, 302)
+        self.assertIn(reverse("bank:login"), response["Location"])
+
+    def test_non_staff_is_refused_and_nothing_is_cached(self):
+        customer = get_user_model().objects.create_user("cache_customer", password=None, is_staff=False)
+        self.client.force_login(customer)
+        self.assertEqual(self.client.get(self.url).status_code, 403)
+        self.assertEqual(self.client.post(self.url, {"action": "with_cache"}).status_code, 403)
+        self.assertIsNone(caches["default"].get(self.keys(customer).report))
+
+    def test_csrf_is_required(self):
+        client = Client(enforce_csrf_checks=True)
+        client.force_login(self.staff)
+        self.assertEqual(client.post(self.url, {"action": "with_cache"}).status_code, 403)
+        page = client.get(self.url)
+        token = re.search(r'name="csrfmiddlewaretoken" value="([^"]+)"', page.content.decode()).group(1)
+        self.assertEqual(client.post(self.url, {"action": "with_cache", "csrfmiddlewaretoken": token}).status_code, 302)
+
+    def test_bad_action_and_method(self):
+        self.client.force_login(self.staff)
+        self.assertEqual(self.client.post(self.url, {"action": "flushall"}).status_code, 400)
+        self.assertEqual(self.client.post(self.url, {}).status_code, 400)
+        self.assertEqual(self.client.put(self.url).status_code, 405)
+
+    def test_page_shows_measurements_controls_and_branding(self):
+        self.client.force_login(self.staff)
+        html = self.client.get(self.url).content.decode()
+        for metric in ("status", "hits", "misses", "hit-rate", "pg", "redis", "speedup", "ttl", "expiry"):
+            self.assertIn(f'data-cache-metric="{metric}"', html)
+        for label in ("Redis cache connection", "Cache HITs", "Cache MISSes", "Cache hit rate", "PostgreSQL query time",
+                      "Redis query time", "Speed improvement", "Cache TTL", "Expiration status", "Connected"):
+            self.assertIn(label, html)
+        for action in cache_lab.ACTIONS:
+            self.assertIn(f'name="action" value="{action}"', html)
+        self.assertIn("HAMRO BANK", html)
+        self.assertIn('class="nav-link is-active" href="/dashboard/labs/"', html)
+
+    def test_hit_miss_counts_reset_and_result_table(self):
+        self.client.force_login(self.staff)
+        for _ in range(2):
+            self.assertRedirects(self.client.post(self.url, {"action": "with_cache"}), self.url + "#lab-result",
+                                 fetch_redirect_response=False)
+        html = self.client.get(self.url).content.decode()
+        self.assertIn("Cache HIT: Redis returned", html)
+        stats = self.client.session["cache_lab_stats"]
+        self.assertEqual((stats["hits"], stats["misses"]), (1, 1))
+        self.assertIn("50.0%", html)
+        self.assertRegex(html, r"\d+ s left")
+        self.client.post(self.url, {"action": "compare"})
+        stats = self.client.session["cache_lab_stats"]
+        self.assertIsNotNone(stats["speedup"])
+        self.assertIn(f"{stats['speedup']}x", self.client.get(self.url).content.decode())
+        self.client.post(self.url, {"action": "reset"})
+        self.assertEqual(self.client.session["cache_lab_stats"], cache_lab.empty_stats())
+        self.client.post(self.url, {"action": "clear"})
+        self.assertIn("Not cached", self.client.get(self.url).content.decode())
+
+    def test_every_action_works_through_the_page(self):
+        self.client.force_login(self.staff)
+        for action in cache_lab.ACTIONS:
+            if action == "failure":                     # the simulated outage logs its fallback
+                with self.assertLogs("account.cache_lab", "WARNING"):
+                    self.assertEqual(self.client.post(self.url, {"action": action}).status_code, 302, action)
+            else:
+                self.assertEqual(self.client.post(self.url, {"action": action}).status_code, 302, action)
+            result = self.client.session["cache_lab_result"]
+            self.assertEqual(result["action"], action)
+            self.assertIsNot(result.get("passed"), False, result)
+            self.assertEqual(self.client.get(self.url).status_code, 200)
+
+    def test_page_works_when_redis_is_down(self):
+        self.client.force_login(self.staff)
+        broken = RedisCache(cache_lab.UNREACHABLE_REDIS, {"OPTIONS": {"socket_connect_timeout": 0.2, "socket_timeout": 0.2}})
+        with mock.patch.object(cache_lab, "lab_cache", return_value=broken), self.assertLogs("account.cache_lab", "WARNING"):
+            self.client.post(self.url, {"action": "with_cache"})
+            html = self.client.get(self.url).content.decode()
+        broken.close()
+        self.assertIn("Unavailable", html)
+        self.assertIn("FALLBACK", html)
+        self.assertIn("1 fallback", html)
+
+    def test_labs_page_links_to_the_lab_and_dashboard_does_not_use_the_cache(self):
+        self.client.force_login(self.staff)
+        labs = self.client.get(reverse("bank:labs"))
+        self.assertContains(labs, f'href="{self.url}"')
+        self.assertContains(labs, "Planned for Step 14F")
+        boom = mock.Mock(side_effect=AssertionError("the banking dashboard must not use the cache"))
+        with mock.patch.object(RedisCache, "get", boom), mock.patch.object(RedisCache, "set", boom):
+            for name in ("bank:overview", "bank:accounts", "bank:transactions", "bank:notifications", "bank:live_snapshot"):
+                self.assertEqual(self.client.get(reverse(name)).status_code, 200, name)
+            self.assertEqual(self.client.get(reverse("bank:deposit")).status_code, 200)
+            self.assert_receipt_redirect(self.post("bank:deposit", {"account": self.a.pk, "amount": "1.00",
+                                                                    "token": self.open_form("bank:deposit")}), "bank:deposit")
+        boom.assert_not_called()
+        self.banking_before = self.banking_snapshot()   # this test made one real deposit on purpose (test database)
+
+
+@skipUnless(find_chrome(), "Google Chrome is not installed; browser harness skipped")
+@skipUnless(uses_redis_cache(), "Cache lab tests need CACHE_BACKEND=redis and a running Redis.")
+class CacheLabLayoutTests(CacheLabDataMixin, TransactionTestCase):
+    SIZES = [1440, 820, 390, 360]
+
+    def test_no_horizontal_overflow(self):
+        self.client.force_login(self.staff)
+        static_root = (ACCOUNT_DIR / "static").as_uri() + "/"
+        url = reverse("bank:cache_lab")
+        pages = {"empty": self.client.get(url)}
+        self.client.post(url, {"action": "compare"})
+        pages["compare"] = self.client.get(url)
+        with self.assertLogs("account.cache_lab", "WARNING"):      # the simulated outage logs its fallback
+            self.client.post(url, {"action": "failure"})
+        pages["failure"] = self.client.get(url)
+        with tempfile.TemporaryDirectory(prefix="cache-layout-") as folder:
+            paths = {}
+            for name, response in pages.items():
+                self.assertEqual(response.status_code, 200, name)
+                html = re.sub(r'<script src="/static/bank/js/(app|sounds)\.js"[^>]*></script>', "", response.content.decode())
+                path = Path(folder) / f"{name}.html"
+                path.write_text(html.replace('"/static/', f'"{static_root}'))
+                paths[name] = path
+            frames = "\n".join(f'<iframe data-page="{n}" data-width="{w}" width="{w}" height="900" src="{p.as_uri()}"></iframe>'
+                               for n, p in paths.items() for w in self.SIZES)
+            harness = Path(folder) / "harness.html"
+            harness.write_text(LAYOUT_HARNESS % {"frames": frames, "sizes": json.dumps(self.SIZES)})
+            results, tail = run_browser_harness(harness)
+        self.assertIsNotNone(results, tail)
+        self.assertEqual(len(results["layout"]), len(paths) * len(self.SIZES))
+        for item in results["layout"]:
+            self.assertLessEqual(item["overflow"], 1, item)
+
+
+@skipUnless(uses_redis_cache(), "Cache lab tests need CACHE_BACKEND=redis and a running Redis.")
+@skipUnless(connection.vendor == "postgresql", "Cache lab tests need PostgreSQL temporary tables.")
+class CacheLabAuthorizationTests(CacheLabDataMixin, TransactionTestCase):
+    """Only ACTIVE SUPERUSERS may see, open or use the Redis Caching Lab; ordinary staff are refused everywhere."""
+
+    url = "/dashboard/labs/cache/"
+
+    def setUp(self):
+        super().setUp()
+        self.ordinary = self.make_staff("cache_ordinary_staff")
+
+    def lab_keys_in_redis(self, user):
+        client = raw_cache_client()
+        try:
+            return [k for k in client.scan_iter(match=f"{TEST_CACHE_PREFIX}:*lab:cache:u{user.pk}:*")]
+        finally:
+            client.close()
+
+    def test_ordinary_staff_get_403_for_the_page_and_every_action(self):
+        self.client.force_login(self.ordinary)
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 403)
+        self.assertContains(response, "Superuser access only", status_code=403)
+        self.assertNotContains(response, "Cache HITs", status_code=403)
+        for action in cache_lab.ACTIONS + ("not-an-action",):
+            self.assertEqual(self.client.post(self.url, {"action": action}).status_code, 403, action)
+        for method in ("head", "put", "delete", "patch"):
+            self.assertEqual(getattr(self.client, method)(self.url).status_code, 403, method)
+        self.assertNotIn("cache_lab_stats", self.client.session)
+        self.assertNotIn("cache_lab_result", self.client.session)
+        self.assertEqual(self.lab_keys_in_redis(self.ordinary), [])       # nothing ran, nothing was cached
+
+    def test_ordinary_staff_with_a_valid_csrf_token_are_still_refused(self):
+        client = Client(enforce_csrf_checks=True)
+        client.force_login(self.ordinary)
+        token = re.search(r'name="csrfmiddlewaretoken" value="([^"]+)"', client.get(reverse("bank:labs")).content.decode()).group(1)
+        self.assertEqual(client.post(self.url, {"action": "compare", "csrfmiddlewaretoken": token}).status_code, 403)
+        self.assertEqual(self.lab_keys_in_redis(self.ordinary), [])
+
+    def test_link_is_hidden_from_ordinary_staff_and_shown_to_superusers(self):
+        self.client.force_login(self.ordinary)
+        labs = self.client.get(reverse("bank:labs"))
+        self.assertEqual(labs.status_code, 200)                           # the Practical Labs page itself stays open
+        self.assertNotContains(labs, self.url)
+        self.assertNotContains(labs, "Redis Caching")
+        self.assertContains(labs, "Planned for Step 14F")
+        for name in ("bank:overview", "bank:accounts", "bank:profile"):
+            self.assertNotContains(self.client.get(reverse(name)), self.url)
+        self.client.force_login(self.staff)
+        self.assertContains(self.client.get(reverse("bank:labs")), f'href="{self.url}"')
+
+    def test_active_superuser_can_open_and_use_the_lab(self):
+        self.client.force_login(self.staff)
+        self.assertContains(self.client.get(self.url), "Cache HITs")
+        self.assertEqual(self.client.post(self.url, {"action": "with_cache"}).status_code, 302)
+        self.assertEqual(self.client.session["cache_lab_result"]["action"], "with_cache")
+
+    def test_losing_superuser_status_takes_effect_on_the_next_request(self):
+        self.client.force_login(self.staff)
+        self.assertEqual(self.client.get(self.url).status_code, 200)
+        get_user_model().objects.filter(pk=self.staff.pk).update(is_superuser=False)
+        self.assertEqual(self.client.get(self.url).status_code, 403)
+        self.assertEqual(self.client.post(self.url, {"action": "with_cache"}).status_code, 403)
+        self.assertNotContains(self.client.get(reverse("bank:labs")), self.url)
+
+    def test_inactive_or_non_staff_superusers_are_refused(self):
+        inactive = get_user_model().objects.create_user("cache_inactive_admin", password=None, is_staff=True,
+                                                       is_superuser=True, is_active=False)
+        self.client.force_login(inactive)
+        for response in (self.client.get(self.url), self.client.post(self.url, {"action": "with_cache"})):
+            self.assertIn(response.status_code, (302, 403))               # never the lab
+            self.assertNotContains(response, "Cache HITs", status_code=response.status_code)
+        not_staff = get_user_model().objects.create_user("cache_superuser_not_staff", password=None,
+                                                        is_staff=False, is_superuser=True)
+        self.client.force_login(not_staff)
+        self.assertEqual(self.client.get(self.url).status_code, 403)
+        self.assertEqual(self.client.post(self.url, {"action": "with_cache"}).status_code, 403)
+        self.assertEqual(self.lab_keys_in_redis(inactive) + self.lab_keys_in_redis(not_staff), [])
+
+    def test_other_staff_pages_keep_their_original_403_wording(self):
+        customer = get_user_model().objects.create_user("cache_customer2", password=None, is_staff=False)
+        self.client.force_login(customer)
+        response = self.client.get(reverse("bank:overview"))
+        self.assertContains(response, "Staff access only", status_code=403)
+        self.assertContains(response, "limited to active staff accounts", status_code=403)

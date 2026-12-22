@@ -10,6 +10,20 @@
     <a class="btn btn-secondary" href="{% url 'bank:overview' %}">Back to overview</a>
   </div>
 </section>
+{% if labs and user.is_active and user.is_superuser %}{# Redis Caching Lab: superusers only (also enforced in the view) #}
+<section class="card" aria-labelledby="available-labs-title">
+  <h2 class="section-title" id="available-labs-title">Available now</h2>
+  <div class="lab-grid">
+    <a class="lab-card" href="{% url 'bank:cache_lab' %}">
+      <span class="icon-badge is-success"><svg class="icon" aria-hidden="true"><use href="#i-zap"></use></svg></span>
+      <span class="lab-number">Lab 14F.1</span>
+      <strong>Redis Caching &amp; Performance</strong>
+      <span class="muted small">Cache HIT and MISS, TTL, stale data, invalidation after COMMIT and PostgreSQL fallback, with measured timings.</span>
+      <code class="lab-source">cache_lab · Redis database 1</code>
+    </a>
+  </div>
+</section>
+{% endif %}
 {% if labs %}
 <section class="card">
   <h2 class="section-title">The six labs</h2>
