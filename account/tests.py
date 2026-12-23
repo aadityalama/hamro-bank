@@ -5866,3 +5866,843 @@ class CacheLabAuthorizationTests(CacheLabDataMixin, TransactionTestCase):
         response = self.client.get(reverse("bank:overview"))
         self.assertContains(response, "Staff access only", status_code=403)
         self.assertContains(response, "limited to active staff accounts", status_code=403)
+
+
+# ---------------------------------------------------------------------------
+# Step 14F.2: Celery Background Tasks & Scheduling Lab
+# Celery runs under this test run's own key prefix, lab prefix, queue and artifact folder
+# (bankpractice/test_runner.py). Integration tests start REAL worker and Beat processes that consume
+# only test queues and connect to the test database; banking data is checked after every test.
+# ---------------------------------------------------------------------------
+
+import signal
+import uuid
+import time as _time
+
+from bankpractice.celery import app as celery_app
+from bankpractice.test_runner import (TEST_CELERY_BASE, TEST_CELERY_KEY_PREFIX, TEST_CELERY_LAB_PREFIX,
+                                      TEST_CELERY_QUEUE)
+
+from . import celery_lab
+from . import tasks as lab_tasks
+
+CELERY_LAB_PY = ACCOUNT_DIR / "celery_lab.py"
+TASKS_PY = ACCOUNT_DIR / "tasks.py"
+CELERY_URL = "/dashboard/labs/celery/"
+CELERY_STATUS_URL = "/dashboard/labs/celery/status/"
+
+
+def celery_redis(url):
+    return redis_py.Redis.from_url(url, decode_responses=True)
+
+
+def celery_redis_up():
+    try:
+        for url in (settings.CELERY_BROKER_URL, settings.CELERY_RESULT_BACKEND):
+            client = celery_redis(url)
+            client.ping()
+            client.close()
+        return True
+    except redis_py.RedisError:
+        return False
+
+
+CELERY_SKIP = "Celery lab tests need a running Redis and PostgreSQL."
+
+
+def pdf_xref_is_valid(data):
+    """Every xref offset of a PDF must point at the start of 'N 0 obj'."""
+    start = int(re.search(rb"startxref\n(\d+)\n%%EOF\n$", data).group(1))
+    table = data[start:].split(b"trailer")[0].split(b"\n")
+    count = int(table[1].split()[1])
+    offsets = [int(line[:10]) for line in table[3:3 + count - 1]]
+    return all(data[offset:].startswith(b"%d 0 obj" % number) for number, offset in enumerate(offsets, 1))
+
+
+class CeleryProcess:
+    """A real `celery worker` or `celery beat` subprocess using only this test run's isolated resources."""
+
+    def __init__(self, kind, queue, name=None, beat_seconds=None):
+        self.kind, self.queue, self.name, self.beat_seconds = kind, queue, name, beat_seconds
+        self.folder = tempfile.mkdtemp(prefix=f"hamro-celery-{kind}-")
+        self.log_path = Path(self.folder) / f"{kind}.log"
+        self.process = None
+
+    def env(self):
+        env = {**os.environ,
+               "DB_NAME": connection.settings_dict["NAME"],          # the TEST database
+               "CELERY_KEY_PREFIX": settings.CELERY_KEY_PREFIX, "CELERY_LAB_PREFIX": settings.CELERY_LAB_PREFIX,
+               "CELERY_LAB_QUEUE": self.queue, "CELERY_TASK_DEFAULT_QUEUE": self.queue,
+               "CELERY_LAB_ARTIFACT_DIR": str(settings.CELERY_LAB_ARTIFACT_DIR),
+               "CHANNELS_REDIS_PREFIX": TEST_CHANNEL_PREFIX, "CACHE_KEY_PREFIX": TEST_CACHE_PREFIX,
+               "CELERY_BEAT_SCHEDULE_FILENAME": str(Path(self.folder) / "celerybeat-schedule")}
+        if self.beat_seconds:
+            env["CELERY_LAB_BEAT_SECONDS"] = str(self.beat_seconds)
+        return env
+
+    def start(self, ready_text, timeout=60):
+        if self.kind == "worker":
+            args = ["worker", "-Q", self.queue, "-n", f"{self.name}@%h", "--concurrency=2", "--loglevel=info",
+                    "--without-gossip", "--without-mingle"]
+        else:
+            args = ["beat", "--loglevel=info"]
+        self.log = open(self.log_path, "w")
+        self.process = subprocess.Popen([sys.executable, "-m", "celery", "-A", "bankpractice", *args],
+                                        cwd=settings.BASE_DIR, env=self.env(), stdout=self.log,
+                                        stderr=subprocess.STDOUT, start_new_session=True)
+        deadline = _time.monotonic() + timeout
+        while _time.monotonic() < deadline:
+            if ready_text in self.log_path.read_text():
+                return
+            if self.process.poll() is not None:
+                break
+            _time.sleep(0.2)
+        tail = self.tail()
+        self.stop()
+        raise AssertionError(f"celery {self.kind} did not start:\n{tail}")
+
+    def tail(self, lines=30):
+        try:
+            return "\n".join(self.log_path.read_text().splitlines()[-lines:])
+        except OSError:
+            return ""
+
+    def stop(self):
+        if self.process is None:
+            return
+        if self.process.poll() is None:
+            self.process.send_signal(signal.SIGTERM)          # warm shutdown
+            try:
+                self.process.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                os.killpg(self.process.pid, signal.SIGKILL)
+                self.process.wait(timeout=10)
+        try:
+            os.killpg(self.process.pid, 0)                    # pool children left behind?
+            os.killpg(self.process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        self.log.close()
+        self.process = None
+        shutil.rmtree(self.folder, ignore_errors=True)
+
+
+class CeleryLabDataMixin(BankingPageMixin):
+    """Real banking rows in the test database, and a check that the Celery lab never changes them."""
+
+    def setUp(self):
+        self.make_accounts()
+        services.deposit(self.a.pk, Decimal("10.00"))
+        services.transfer(self.a.pk, self.b.pk, Decimal("5.00"))
+        self.staff = get_user_model().objects.create_user("celery_admin", password=None, is_staff=True, is_superuser=True)
+        self.banking_before = self.banking_snapshot()
+
+    def tearDown(self):
+        self.assertEqual(self.banking_snapshot(), self.banking_before, "the Celery lab changed banking data")
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT count(*) FROM information_schema.tables WHERE table_name LIKE 'celery_lab%%' "
+                           "AND table_schema NOT LIKE 'pg_temp%%'")
+            self.assertEqual(cursor.fetchone()[0], 0, "demo tables must be temporary")
+        celery_lab.clear(self.staff.pk)
+        super().tearDown()
+
+    def banking_snapshot(self):
+        return (sorted(Account.objects.values_list("account_number", "balance")),
+                sorted(Transaction.objects.values_list("pk", "transaction_type", "amount", "balance_after")),
+                IdempotencyRecord.objects.count(), ChatMessage.objects.count())
+
+    def rows(self, user=None):
+        return {row["id"]: row for row in celery_lab.task_rows((user or self.staff).pk, limit=100)}
+
+    def wait_for(self, task_id, states=("SUCCESS", "FAILURE"), timeout=30, user=None):
+        deadline = _time.monotonic() + timeout
+        seen = []
+        while _time.monotonic() < deadline:
+            row = self.rows(user).get(task_id)
+            if row and (not seen or seen[-1] != row["state"]):
+                seen.append(row["state"])
+            # Final only when the worker's own record is final too (task_postrun runs after Celery stores the result).
+            if row and row["state"] in states and row["backend_state"] is None and row["total_ms"] is not None:
+                return row, seen
+            _time.sleep(0.1)
+        self.fail(f"task {task_id[:8]} did not reach {states} in {timeout} s (states seen: {seen}); "
+                  f"worker log:\n{getattr(self, 'worker_tail', lambda: '')()}")
+
+
+@skipUnless(celery_redis_up(), CELERY_SKIP)
+class CeleryLabConfigTests(TestCase):
+    def test_broker_and_results_use_redis_databases_2_and_3_apart_from_channels_and_cache(self):
+        self.assertTrue(settings.CELERY_BROKER_URL.endswith("/2"), settings.CELERY_BROKER_URL)
+        self.assertTrue(settings.CELERY_RESULT_BACKEND.endswith("/3"), settings.CELERY_RESULT_BACKEND)
+        self.assertTrue(settings.REDIS_URL.endswith("/0"))
+        self.assertTrue(settings.CACHE_REDIS_URL.endswith("/1"))
+        self.assertEqual(celery_app.conf.broker_url, settings.CELERY_BROKER_URL)
+        self.assertEqual(celery_app.conf.result_backend, settings.CELERY_RESULT_BACKEND)
+
+    def test_tests_use_their_own_prefixes_queue_and_artifact_folder(self):
+        self.assertTrue(TEST_CELERY_BASE.startswith("hamro_bank:test:"))
+        self.assertEqual(settings.CELERY_KEY_PREFIX, TEST_CELERY_KEY_PREFIX)
+        self.assertEqual(settings.CELERY_LAB_PREFIX, TEST_CELERY_LAB_PREFIX)
+        self.assertEqual(settings.CELERY_LAB_QUEUE, TEST_CELERY_QUEUE)
+        self.assertEqual(celery_app.conf.broker_transport_options["global_keyprefix"], TEST_CELERY_KEY_PREFIX)
+        self.assertEqual(celery_app.conf.result_backend_transport_options["global_keyprefix"], TEST_CELERY_KEY_PREFIX)
+        self.assertEqual(celery_app.conf.task_default_queue, TEST_CELERY_QUEUE)
+        self.assertTrue(celery_app.backend.get_key_for_task("x").startswith(TEST_CELERY_KEY_PREFIX.encode()))
+        self.assertNotIn(str(settings.BASE_DIR), str(settings.CELERY_LAB_ARTIFACT_DIR))
+        # the real values the dev server uses
+        self.assertEqual(os.environ.get("CELERY_KEY_PREFIX", "hamro_bank:celery:"), "hamro_bank:celery:")
+
+    def test_safe_serialization_time_limits_and_result_expiry(self):
+        conf = celery_app.conf
+        self.assertEqual(conf.task_serializer, "json")
+        self.assertEqual(conf.result_serializer, "json")
+        self.assertEqual(list(conf.accept_content), ["json"])
+        self.assertEqual(list(conf.result_accept_content), ["json"])
+        self.assertEqual(conf.result_expires.total_seconds() if hasattr(conf.result_expires, "total_seconds")
+                         else conf.result_expires, settings.CELERY_RESULT_EXPIRES)
+        self.assertGreater(conf.task_time_limit, conf.task_soft_time_limit)
+        self.assertLessEqual(conf.task_time_limit, 120)
+        self.assertTrue(conf.task_track_started)
+        self.assertEqual(conf.worker_prefetch_multiplier, 1)
+        self.assertLessEqual(conf.broker_connection_timeout, 2)
+        self.assertEqual(conf.beat_schedule["celery-lab-scheduled-tick"]["task"], lab_tasks.lab_scheduled_tick.name)
+
+    def test_settings_refuse_shared_redis_databases(self):
+        cases = [({"CELERY_BROKER_URL": "redis://127.0.0.1:6379/1"}, "CELERY_BROKER_URL must use a different Redis database from CACHE_REDIS_URL"),
+                 ({"CELERY_RESULT_BACKEND": "redis://127.0.0.1:6379/0"}, "CELERY_RESULT_BACKEND must use a different Redis database from REDIS_URL"),
+                 ({"CELERY_RESULT_BACKEND": "redis://127.0.0.1:6379/2"}, "must use different Redis databases")]
+        for extra, message in cases:
+            env = {**os.environ, "CACHE_BACKEND": "redis", "REDIS_URL": "redis://127.0.0.1:6379/0",
+                   "CACHE_REDIS_URL": "redis://127.0.0.1:6379/1", **extra}
+            done = subprocess.run([sys.executable, "manage.py", "check"], cwd=settings.BASE_DIR, env=env,
+                                  capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(done.returncode, 0, extra)
+            self.assertIn(message, done.stderr, extra)
+
+    def test_env_example_requirements_and_gitignore(self):
+        example = (settings.BASE_DIR / ".env.example").read_text()
+        for line in ("CELERY_BROKER_URL=redis://127.0.0.1:6379/2", "CELERY_RESULT_BACKEND=redis://127.0.0.1:6379/3",
+                     "CELERY_KEY_PREFIX=hamro_bank:celery:", "CELERY_TASK_DEFAULT_QUEUE=hamro_bank"):
+            self.assertIn(line, example)
+        self.assertIn("celery==5.7.0", (settings.BASE_DIR / "requirements.txt").read_text().splitlines())
+        ignored = (settings.BASE_DIR / ".gitignore").read_text()
+        self.assertIn("var/", ignored)
+        self.assertIn("celerybeat-schedule", ignored)
+
+    def test_banking_code_never_uses_celery_and_lab_never_flushes_or_touches_banking_models(self):
+        import ast
+        for module in ("services.py", "consumers.py", "dashboard.py", "operations.py", "forms.py", "models.py",
+                       "chat_consumers.py", "notifications.py"):
+            source = (ACCOUNT_DIR / module).read_text()
+            for word in ("celery", "tasks", ".delay(", "apply_async"):
+                self.assertNotIn(word, source, f"{module} mentions {word}")
+        for path in (CELERY_LAB_PY, TASKS_PY):
+            tree = ast.parse(path.read_text())
+            calls = {node.func.attr.lower() for node in ast.walk(tree)
+                     if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)}
+            self.assertFalse(calls & {"flushdb", "flushall", "keys", "execute_command"}, (path.name, calls))
+            imported = {alias.name for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom))
+                        for alias in node.names}
+            imported |= {node.module or "" for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
+            for forbidden in ("models", "services", "Account", "Transaction", "IdempotencyRecord", "send_mail",
+                              "django.core.mail", "pickle"):
+                self.assertNotIn(forbidden, imported, (path.name, forbidden))
+
+
+@skipUnless(celery_redis_up(), CELERY_SKIP)
+@skipUnless(connection.vendor == "postgresql", CELERY_SKIP)
+@override_settings(CELERY_LAB_QUEUE=f"{TEST_CELERY_QUEUE}.noworker", CELERY_LAB_SLOW_SECONDS=0.3)
+class CeleryLabLogicTests(CeleryLabDataMixin, TransactionTestCase):
+    """Lab behaviour that needs no worker: tasks are really published, but no worker consumes this queue."""
+
+    def queue_length(self, queue=None):
+        client = celery_redis(settings.CELERY_BROKER_URL)
+        try:
+            return client.llen(celery_lab.broker_queue_keys(queue or celery_lab.lab_queue())[0])
+        finally:
+            client.close()
+
+    def test_dispatch_records_the_task_then_publishes_it_to_the_test_queue(self):
+        before = self.queue_length()
+        sent = celery_lab.dispatch(lab_tasks.lab_slow_job, self.staff.pk, "async", "Slow job", args=[0.1])
+        self.assertEqual(sent["state"], "PENDING")
+        self.assertIsNone(sent["error"])
+        self.assertIsNotNone(sent["dispatch_ms"])
+        self.assertEqual(self.queue_length(), before + 1)
+        row = self.rows()[sent["task_id"]]
+        self.assertEqual((row["state"], row["demo"], row["task"]), ("PENDING", "async", "lab_slow_job"))
+        message = json.loads(celery_redis(settings.CELERY_BROKER_URL).lindex(
+            celery_lab.broker_queue_keys(celery_lab.lab_queue())[0], 0))
+        self.assertEqual(message["content-type"], "application/json")      # JSON, never pickle
+        self.assertEqual(message["headers"]["id"], sent["task_id"])
+
+    def test_dispatch_reports_a_broker_error_instead_of_raising(self):
+        from kombu.exceptions import OperationalError
+        with mock.patch.object(lab_tasks.lab_slow_job, "apply_async", side_effect=OperationalError("refused")):
+            sent = celery_lab.dispatch(lab_tasks.lab_slow_job, self.staff.pk, "async", "Slow job", args=[0.1])
+        self.assertEqual((sent["state"], sent["error"]), ("NOT_QUEUED", "OperationalError"))
+        self.assertEqual(self.rows()[sent["task_id"]]["state"], "NOT_QUEUED")
+
+    def test_worker_signal_updates_only_touch_lab_records(self):
+        self.assertFalse(celery_lab.mark_started("not-a-lab-task"))
+        self.assertFalse(celery_lab.mark_finished("not-a-lab-task", "SUCCESS", {}))
+        task_id = str(uuid.uuid4())
+        celery_lab.create_record(self.staff.pk, task_id, "retry", "Gateway", lab_tasks.lab_unreliable_gateway.name)
+        celery_lab.mark_started(task_id, "w1@test")
+        from celery.exceptions import Retry
+        celery_lab.mark_finished(task_id, "RETRY", Retry(exc=lab_tasks.TransientGatewayError("timeout"), when=1))
+        self.assertEqual(self.rows()[task_id]["state"], "RETRY")
+        celery_lab.mark_started(task_id, "w1@test")
+        celery_lab.mark_finished(task_id, "SUCCESS", {"attempts": 2})
+        row = self.rows()[task_id]
+        self.assertEqual((row["state"], row["retries"], row["countdowns"], row["attempts"]), ("SUCCESS", 1, [1], 2))
+        self.assertEqual(row["result"], "attempts: 2")
+        self.assertIn("TransientGatewayError", row["retry_reason"])
+        self.assertIsNone(row["error"])
+        self.assertIsNotNone(row["runtime_ms"])
+        self.assertIsNotNone(row["total_ms"])
+
+    def test_result_is_read_from_celery_while_the_worker_signal_has_not_run_yet(self):
+        task_id = str(uuid.uuid4())
+        celery_lab.create_record(self.staff.pk, task_id, "async", "Gap", lab_tasks.lab_slow_job.name)
+        celery_app.backend.store_result(task_id, {"job": "x", "seconds": 1.0}, "SUCCESS")   # as the worker does first
+        row = self.rows()[task_id]
+        self.assertEqual((row["state"], row["backend_state"], row["result"]), ("SUCCESS", "SUCCESS", "job: x · seconds: 1.0"))
+        self.assertIsNone(row["runtime_ms"])                                # not invented: the signal measures it
+        failed = str(uuid.uuid4())
+        celery_lab.create_record(self.staff.pk, failed, "states", "Gap failure", lab_tasks.lab_always_fails.name)
+        celery_app.backend.store_result(failed, lab_tasks.SimulatedTaskError("boom"), "FAILURE")
+        self.assertEqual(self.rows()[failed]["error"], "SimulatedTaskError: boom")
+
+    def test_counts_come_only_from_recorded_states(self):
+        rows = [{"state": s, "retries": r} for s, r in
+                (("PENDING", 0), ("STARTED", 0), ("SUCCESS", 2), ("FAILURE", 0), ("RETRY", 1), ("NOT_QUEUED", 0), ("REVOKED", 0))]
+        counts = celery_lab.count_states(rows)
+        self.assertEqual(counts, {"pending": 1, "running": 1, "succeeded": 1, "failed": 1, "retry_waiting": 1,
+                                  "retries": 3, "retried_tasks": 2, "revoked": 1, "not_queued": 1, "total": 7})
+        self.assertEqual(celery_lab.count_states([])["total"], 0)
+
+    def test_no_worker_is_reported_when_none_answers(self):
+        status = celery_lab.worker_status(timeout=0.3)
+        self.assertEqual((status["online"], status["names"]), (0, []))      # never invented
+
+    def test_receipt_pdf_is_a_valid_minimal_pdf_with_synthetic_data_only(self):
+        task_id = str(uuid.uuid4())
+        info = celery_lab.write_receipt(self.staff.pk, task_id, "LAB-001234", "w1@test")
+        data = celery_lab.receipt_path(self.staff.pk, task_id).read_bytes()
+        self.assertEqual(info["bytes"], len(data))
+        self.assertTrue(data.startswith(b"%PDF-1.4\n"))
+        self.assertTrue(data.endswith(b"%%EOF\n"))
+        self.assertTrue(pdf_xref_is_valid(data))
+        for text in (b"HAMRO BANK", b"Smart Banking Solutions", b"DEMO RECEIPT - SYNTHETIC DATA", b"LAB-001234"):
+            self.assertIn(text, data)
+        for account in Account.objects.all():
+            self.assertNotIn(account.account_number.encode(), data)
+        self.assertNotIn(str(settings.CELERY_LAB_ARTIFACT_DIR), str(settings.BASE_DIR / "account" / "static"))
+
+    def test_receipt_path_rejects_anything_but_a_task_id(self):
+        for bad in ("../../etc/passwd", "x", "", "0" * 36, str(uuid.uuid4()).upper(), str(uuid.uuid4()) + "/x"):
+            with self.assertRaises(ValueError, msg=bad):
+                celery_lab.receipt_path(self.staff.pk, bad)
+
+    def test_notice_side_effect_happens_once_per_job(self):
+        first = celery_lab.apply_notice_once(self.staff.pk, "job-1", "t1")
+        second = celery_lab.apply_notice_once(self.staff.pk, "job-1", "t2")
+        other = celery_lab.apply_notice_once(self.staff.pk, "job-2", "t3")
+        self.assertEqual((first["applied"], first["effect_count"]), (True, 1))
+        self.assertEqual((second["applied"], second["effect_count"]), (False, 1))
+        self.assertEqual((other["applied"], other["effect_count"]), (True, 1))
+
+    def test_duplicate_requests_send_one_task(self):
+        before = self.queue_length()
+        result = celery_lab.run("duplicate", self.staff.pk)
+        self.assertEqual([s["state"] for s in result["steps"]], ["PENDING", "SKIPPED", "SKIPPED", "PENDING"])
+        self.assertEqual(self.queue_length(), before + 2)                   # 1 job + 1 simulated redelivery
+        first = result["steps"][0]["task_id"]
+        guards = list(celery_lab.store().scan_iter(match=celery_lab.user_prefix(self.staff.pk) + "dedupe:*"))
+        self.assertEqual(len(guards), 1)
+        job_key = guards[0].rsplit("dedupe:", 1)[1]
+        self.assertEqual(first, str(uuid.uuid5(celery_lab.DEDUPE_NAMESPACE, f"u{self.staff.pk}:{job_key}")))  # deterministic
+        self.assertEqual(celery_lab.store().get(guards[0]), first)
+        self.assertGreater(celery_lab.store().ttl(guards[0]), 0)
+        self.assertIn(first[:8], result["steps"][1]["note"])
+
+    def test_rollback_never_sends_the_on_commit_task(self):
+        result = celery_lab.run("rollback", self.staff.pk)
+        self.assertEqual(result["steps"][0]["state"], "NOT SENT")
+        rollback_tasks = [r for r in self.rows().values() if r["demo"] == "rollback"]
+        self.assertEqual(len(rollback_tasks), 1)                            # only the wrong-way task exists
+        self.assertIn("rolled back", rollback_tasks[0]["label"])
+
+    def test_on_commit_task_is_sent_only_after_commit(self):
+        before = self.queue_length()
+        result = celery_lab.run("on_commit", self.staff.pk)
+        self.assertEqual(result["steps"][0]["state"], "NOT SENT YET")       # nothing sent while the transaction was open
+        self.assertEqual(result["steps"][1]["state"], "PENDING")
+        self.assertEqual(self.queue_length(), before + 2)
+        self.assertGreaterEqual(result["request_ms"], 2 * celery_lab.TXN_HOLD_SECONDS * 1000)
+
+    def test_broker_failure_keeps_the_committed_change_and_reports_the_lost_task(self):
+        result = celery_lab.run("broker_down", self.staff.pk)
+        self.assertTrue(result["passed"], result)
+        self.assertEqual(result["steps"][0]["state"], "COMMITTED")
+        self.assertEqual((result["steps"][1]["state"], result["steps"][1]["error"]), ("NOT_QUEUED", "OperationalError"))
+        self.assertLess(result["steps"][1]["dispatch_ms"], 3000)
+        self.assertIn("outbox", result["summary"])
+        self.assertEqual(celery_redis(settings.CELERY_BROKER_URL).ping(), True)   # the real Redis kept running
+
+    def test_worker_unavailable_leaves_the_task_pending_in_its_own_queue(self):
+        result = celery_lab.run("worker_down", self.staff.pk)
+        step = result["steps"][0]
+        self.assertEqual(step["state"], "PENDING")
+        self.assertEqual(self.queue_length(celery_lab.offline_queue(self.staff.pk)), 1)
+        self.assertEqual(self.rows()[step["task_id"]]["state"], "PENDING")
+        celery_lab.clear(self.staff.pk)
+        self.assertEqual(self.queue_length(celery_lab.offline_queue(self.staff.pk)), 0)
+
+    def test_scheduler_status_and_switch(self):
+        self.assertFalse(celery_lab.scheduler_status(self.staff.pk)["running"])
+        other = get_user_model().objects.create_user("celery_admin_2", password=None, is_staff=True, is_superuser=True)
+        try:
+            celery_lab.run("beat_start", self.staff.pk)
+            status = celery_lab.scheduler_status(self.staff.pk)
+            self.assertEqual(status["enabled_for"], "you")
+            self.assertLessEqual(status["enabled_ttl"], celery_lab.BEAT_SWITCH_SECONDS)
+            self.assertEqual(celery_lab.scheduler_status(other.pk)["enabled_for"], "another superuser")
+            self.assertFalse(celery_lab.run("beat_start", other.pk)["passed"] is None)
+            celery_lab.run("beat_stop", other.pk)                           # cannot switch off someone else's
+            self.assertEqual(celery_lab.scheduler_status(self.staff.pk)["enabled_for"], "you")
+            self.assertEqual(lab_tasks.lab_scheduled_tick.apply(task_id=str(uuid.uuid4())).get()["recorded"], True)
+            celery_lab.store().set(celery_lab.beat_key("last_sent"), repr(_time.time()))
+            self.assertTrue(celery_lab.scheduler_status(self.staff.pk)["running"])
+            self.assertEqual(celery_lab.scheduler_status(self.staff.pk)["ticks"], 1)
+            celery_lab.run("beat_stop", self.staff.pk)
+            self.assertIsNone(celery_lab.scheduler_status(self.staff.pk)["enabled_for"])
+            self.assertEqual(lab_tasks.lab_scheduled_tick.apply(task_id=str(uuid.uuid4())).get()["recorded"], False)
+        finally:
+            celery_lab.store().delete(celery_lab.beat_key("enabled"), celery_lab.beat_key("last_sent"),
+                                      celery_lab.beat_key("last_run"))
+            celery_lab.clear(other.pk)
+
+    def test_clear_removes_only_this_users_lab_data(self):
+        other = get_user_model().objects.create_user("celery_admin_3", password=None, is_staff=True, is_superuser=True)
+        mine = celery_lab.dispatch(lab_tasks.lab_slow_job, self.staff.pk, "async", "Mine", args=[0.1])["task_id"]
+        theirs = celery_lab.dispatch(lab_tasks.lab_slow_job, other.pk, "async", "Theirs", args=[0.1])["task_id"]
+        celery_lab.write_receipt(self.staff.pk, mine, "LAB-000001", None)
+        celery_lab.write_receipt(other.pk, theirs, "LAB-000002", None)
+        celery_lab.apply_notice_once(self.staff.pk, "job", mine)
+        celery_lab.apply_notice_once(other.pk, "job", theirs)
+        try:
+            result = celery_lab.clear(self.staff.pk)
+            self.assertEqual(result["deleted"]["records"], 1)
+            self.assertEqual(result["deleted"]["files"], 1)
+            self.assertEqual(self.rows(), {})
+            self.assertFalse(celery_lab.receipt_path(self.staff.pk, mine).exists())
+            self.assertEqual(list(self.rows(other)), [theirs])
+            self.assertTrue(celery_lab.receipt_path(other.pk, theirs).exists())
+            self.assertEqual(celery_lab.apply_notice_once(other.pk, "job", "again")["applied"], False)
+            self.assertEqual(celery_lab.apply_notice_once(self.staff.pk, "job", "again")["applied"], True)
+        finally:
+            celery_lab.clear(other.pk)
+
+
+@skipUnless(celery_redis_up(), CELERY_SKIP)
+@skipUnless(connection.vendor == "postgresql", CELERY_SKIP)
+@override_settings(CELERY_LAB_QUEUE=f"{TEST_CELERY_QUEUE}.worker", CELERY_LAB_SLOW_SECONDS=1.0)
+class CeleryLabWorkerIntegrationTests(CeleryLabDataMixin, TransactionTestCase):
+    """A REAL Celery worker process (not eager mode) runs the lab tasks against the test database."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.worker = CeleryProcess("worker", f"{TEST_CELERY_QUEUE}.worker", name=f"labtest-{TEST_CELERY_BASE[-12:]}")
+        try:
+            cls.worker.start("ready.")
+        except Exception:
+            super().tearDownClass()
+            raise
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.worker.stop()
+        super().tearDownClass()
+
+    def worker_tail(self):
+        return self.worker.tail()
+
+    def test_worker_broker_and_result_backend_status_are_measured(self):
+        status = celery_lab.worker_status()
+        self.assertEqual(status["online"], 1, status)
+        self.assertTrue(status["names"][0].startswith(self.worker.name + "@"), status)
+        self.assertTrue(celery_lab.broker_status()["ok"])
+        self.assertTrue(celery_lab.results_status()["ok"])
+
+    def test_async_returns_sooner_than_sync_but_the_work_takes_as_long(self):
+        sync = celery_lab.run("sync", self.staff.pk)
+        self.assertGreaterEqual(sync["request_ms"], 1000)
+        sent = celery_lab.run("async", self.staff.pk)
+        self.assertLess(sent["request_ms"], 500)
+        self.assertLess(sent["async_request_ms"], sync["sync_request_ms"])
+        row, seen = self.wait_for(sent["async_task_id"])
+        self.assertEqual(row["state"], "SUCCESS")
+        self.assertGreaterEqual(row["runtime_ms"], 1000)
+        self.assertGreaterEqual(row["total_ms"], row["runtime_ms"])
+        self.assertTrue(row["worker"].startswith(self.worker.name))
+        self.assertEqual(celery_app.AsyncResult(sent["async_task_id"]).state, "SUCCESS")   # Celery's own backend agrees
+
+    def test_task_states_pending_started_retry_success_and_failure(self):
+        result = celery_lab.run("states", self.staff.pk)
+        pending, slow, flaky, failing = (s["task_id"] for s in result["steps"])
+        seen = {}
+        deadline = _time.monotonic() + 30
+        while _time.monotonic() < deadline:
+            rows = self.rows()
+            for task_id in (pending, slow, flaky, failing):
+                state = rows[task_id]["state"]
+                if state not in seen.setdefault(task_id, []):
+                    seen[task_id].append(state)
+            if all(rows[t]["state"] in ("SUCCESS", "FAILURE") and rows[t]["total_ms"] is not None
+                   for t in (pending, slow, flaky, failing)):
+                break
+            _time.sleep(0.05)
+        self.assertEqual(seen[pending][0], "PENDING")
+        self.assertEqual(seen[pending][-1], "SUCCESS")
+        self.assertIn("STARTED", seen[slow])
+        self.assertIn("RETRY", seen[flaky], seen[flaky])
+        self.assertEqual(seen[flaky][-1], "SUCCESS")
+        self.assertEqual(seen[failing][-1], "FAILURE")
+        rows = self.rows()
+        self.assertGreaterEqual(rows[pending]["total_ms"], celery_lab.STATE_COUNTDOWN * 1000 - 50)
+        self.assertEqual(rows[flaky]["retries"], 1)
+        self.assertIn("SimulatedTaskError", rows[failing]["error"])
+        self.assertEqual(celery_app.AsyncResult(failing).state, "FAILURE")
+
+    def test_retry_uses_bounded_exponential_backoff(self):
+        result = celery_lab.run("retry", self.staff.pk)
+        row, seen = self.wait_for(result["steps"][0]["task_id"], timeout=40)
+        self.assertEqual(row["state"], "SUCCESS")
+        self.assertEqual(row["retries"], celery_lab.RETRY_FAIL_TIMES)
+        self.assertEqual(row["countdowns"], [1, 2, 4])                      # min(4, 1 * 2**n)
+        self.assertEqual(row["attempts"], 4)
+        attempts = json.loads(celery_lab.store().hget(celery_lab.task_key(row["id"]), "attempts"))
+        gaps = [later - earlier for earlier, later in zip(attempts, attempts[1:])]
+        for gap, countdown in zip(gaps, [1, 2, 4]):
+            self.assertGreaterEqual(gap, countdown - 0.05, gaps)
+        self.assertIn("RETRY", seen)
+
+    def test_duplicate_delivery_applies_the_side_effect_once(self):
+        result = celery_lab.run("duplicate", self.staff.pk)
+        first, redelivery = result["steps"][0]["task_id"], result["steps"][3]["task_id"]
+        a, _ = self.wait_for(first)
+        b, _ = self.wait_for(redelivery)
+        detail = [(r["id"][:8], r["attempts"], r["result"], r["queued_at"]) for r in (a, b)]
+        self.assertEqual((a["attempts"], b["attempts"]), (1, 1), detail)
+        outcomes = sorted([a["result"], b["result"]])
+        self.assertIn("applied: True · effect count: 1", outcomes[1], detail)
+        self.assertIn("applied: False · effect count: 1", outcomes[0], detail)
+
+    def test_on_commit_task_sees_committed_and_inside_transaction_task_sees_in_progress(self):
+        result = celery_lab.run("on_commit", self.staff.pk)
+        right, _ = self.wait_for(result["steps"][1]["task_id"])
+        wrong, _ = self.wait_for(result["steps"][2]["task_id"])
+        self.assertEqual(right["result"], "transaction: committed")
+        self.assertEqual(wrong["result"], "transaction: in progress")
+
+    def test_rolled_back_transaction_sends_nothing_and_the_wrong_way_task_finds_it_aborted(self):
+        result = celery_lab.run("rollback", self.staff.pk)
+        self.assertEqual(result["steps"][0]["state"], "NOT SENT")
+        wrong, _ = self.wait_for(result["steps"][1]["task_id"])
+        self.assertEqual(wrong["result"], "transaction: aborted")
+        self.assertEqual(len([r for r in self.rows().values() if r["demo"] == "rollback"]), 1)
+
+    def test_receipt_is_generated_in_the_background_and_downloadable_only_by_its_owner(self):
+        result = celery_lab.run("receipt", self.staff.pk)
+        task_id = result["steps"][0]["task_id"]
+        row, _ = self.wait_for(task_id)
+        self.assertEqual(row["state"], "SUCCESS")
+        self.assertEqual(row["download"], f"/dashboard/labs/celery/receipts/{task_id}/")
+        self.client.force_login(self.staff)
+        response = self.client.get(row["download"])
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["Content-Type"], "application/pdf")
+        self.assertIn("attachment", response["Content-Disposition"])
+        data = b"".join(response.streaming_content)
+        self.assertTrue(data.startswith(b"%PDF-1.4") and pdf_xref_is_valid(data))
+        self.assertIn(b"DEMO RECEIPT - SYNTHETIC DATA", data)
+        self.assertIn(b"no-cache", response["Cache-Control"].encode())
+        other = get_user_model().objects.create_user("celery_admin_other", password=None, is_staff=True, is_superuser=True)
+        self.client.force_login(other)
+        self.assertEqual(self.client.get(row["download"]).status_code, 404)
+        self.client.force_login(self.make_staff("celery_plain_staff"))
+        self.assertEqual(self.client.get(row["download"]).status_code, 403)
+        self.client.logout()
+        self.assertEqual(self.client.get(row["download"]).status_code, 302)
+
+    def test_task_in_an_unconsumed_queue_stays_pending_while_the_worker_is_up(self):
+        result = celery_lab.run("worker_down", self.staff.pk)
+        task_id = result["steps"][0]["task_id"]
+        _time.sleep(2)
+        self.assertEqual(self.rows()[task_id]["state"], "PENDING")
+        self.assertEqual(celery_lab.worker_status()["online"], 1)          # a worker exists, but not for that queue
+
+
+@skipUnless(celery_redis_up(), CELERY_SKIP)
+@skipUnless(connection.vendor == "postgresql", CELERY_SKIP)
+@override_settings(CELERY_LAB_QUEUE=f"{TEST_CELERY_QUEUE}.beat")
+class CeleryLabBeatIntegrationTests(CeleryLabDataMixin, TransactionTestCase):
+    """REAL Celery Beat and worker processes with a 1-second schedule on test-only resources."""
+
+    def test_beat_sends_the_lab_task_and_ticks_are_recorded_only_while_switched_on(self):
+        queue = f"{TEST_CELERY_QUEUE}.beat"
+        worker = CeleryProcess("worker", queue, name=f"beattest-{TEST_CELERY_BASE[-12:]}")
+        beat = CeleryProcess("beat", queue, beat_seconds=1)
+        try:
+            worker.start("ready.")
+            self.assertFalse(celery_lab.scheduler_status(self.staff.pk)["running"])
+            celery_lab.run("beat_start", self.staff.pk)
+            beat.start("beat: Starting...")
+            deadline = _time.monotonic() + 30
+            status = None
+            while _time.monotonic() < deadline:
+                status = celery_lab.scheduler_status(self.staff.pk)
+                if status["running"] and status["ticks"] >= 2:
+                    break
+                _time.sleep(0.2)
+            self.assertTrue(status["running"], (status, beat.tail()))
+            self.assertGreaterEqual(status["ticks"], 2, (status, worker.tail()))
+            ticks = [r for r in self.rows().values() if r["demo"] == "beat"]
+            self.assertGreaterEqual(len(ticks), 2)
+            celery_lab.run("beat_stop", self.staff.pk)
+            _time.sleep(0.5)
+            stopped_at = celery_lab.scheduler_status(self.staff.pk)["ticks"]
+            _time.sleep(2.5)
+            later = celery_lab.scheduler_status(self.staff.pk)
+            self.assertEqual(later["ticks"], stopped_at)                  # Beat still sends, nothing is recorded
+            self.assertLess(later["last_sent_age"], 2.5)
+        finally:
+            beat.stop()
+            worker.stop()
+            celery_lab.store().delete(celery_lab.beat_key("enabled"), celery_lab.beat_key("last_sent"),
+                                      celery_lab.beat_key("last_run"))
+
+
+@skipUnless(celery_redis_up(), CELERY_SKIP)
+@skipUnless(connection.vendor == "postgresql", CELERY_SKIP)
+@override_settings(CELERY_LAB_QUEUE=f"{TEST_CELERY_QUEUE}.views", CELERY_LAB_SLOW_SECONDS=0.3)
+class CeleryLabViewTests(CeleryLabDataMixin, TransactionTestCase):
+    def setUp(self):
+        super().setUp()
+        self.client.force_login(self.staff)
+
+    def test_page_shows_measured_metrics_every_demo_and_the_safety_note(self):
+        response = self.client.get(CELERY_URL)
+        self.assertEqual(response.status_code, 200)
+        html = response.content.decode()
+        for name in ("worker", "broker", "results", "pending", "running", "succeeded", "failed", "retried",
+                     "scheduler", "execution", "request", "comparison"):
+            self.assertIn(f'data-celery-metric="{name}"', html)
+        for action in celery_lab.ACTIONS:
+            self.assertIn(f'name="action" value="{action}"', html)
+        self.assertContains(response, "No worker")                           # none consumes the test queue
+        self.assertContains(response, "Redis database 2")
+        self.assertContains(response, "Redis database 3")
+        self.assertContains(response, "never queued in Celery")
+        self.assertContains(response, "transactional outbox")
+        self.assertContains(response, "HAMRO BANK")
+        self.assertContains(response, "bank/js/celery_lab.js")
+
+    def test_every_action_redirects_and_stores_a_result(self):
+        for action in celery_lab.ACTIONS:
+            response = self.client.post(CELERY_URL, {"action": action})
+            self.assertEqual(response.status_code, 302, action)
+            self.assertEqual(response["Location"], CELERY_URL + "#lab-result")
+            result = self.client.session["celery_lab_result"]
+            self.assertEqual(result["action"], action)
+            self.assertIsNotNone(result["request_ms"])
+            page = self.client.get(CELERY_URL)
+            self.assertContains(page, f"Result: {result['title']}")
+        stats = self.client.session["celery_lab_stats"]                      # Clear ran last: comparison reset,
+        self.assertEqual((stats["sync_request_ms"], stats["async_request_ms"], stats["speedup"]), (None, None, None))
+        self.assertEqual(stats["last_action"], "Clear lab history")           # its own request time is measured
+        self.assertIsNotNone(stats["last_request_ms"])
+
+    def test_compare_stores_both_request_times(self):
+        self.client.post(CELERY_URL, {"action": "compare"})
+        stats = self.client.session["celery_lab_stats"]
+        self.assertGreaterEqual(stats["sync_request_ms"], 300)
+        self.assertLess(stats["async_request_ms"], stats["sync_request_ms"])
+        self.assertGreater(stats["speedup"], 1)
+        self.assertContains(self.client.get(CELERY_URL), f"{stats['speedup']}x sooner")
+
+    def test_unknown_action_and_wrong_methods_are_refused(self):
+        self.assertEqual(self.client.post(CELERY_URL, {"action": "flushall"}).status_code, 400)
+        self.assertEqual(self.client.put(CELERY_URL).status_code, 405)
+        self.assertNotIn("celery_lab_result", self.client.session)
+
+    def test_status_endpoint_lists_only_the_users_own_tasks(self):
+        mine = celery_lab.dispatch(lab_tasks.lab_slow_job, self.staff.pk, "async", "Mine", args=[0.1])["task_id"]
+        other = get_user_model().objects.create_user("celery_admin_4", password=None, is_staff=True, is_superuser=True)
+        theirs = celery_lab.dispatch(lab_tasks.lab_slow_job, other.pk, "async", "Theirs", args=[0.1])["task_id"]
+        try:
+            response = self.client.get(CELERY_STATUS_URL)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response["Content-Type"], "application/json")
+            self.assertIn("no-cache", response["Cache-Control"])
+            data = response.json()
+            self.assertEqual([t["id"] for t in data["tasks"]], [mine])
+            self.assertNotIn(theirs, response.content.decode())
+            self.assertEqual(data["counts"]["pending"], 1)
+            self.assertEqual(data["worker"]["online"], 0)
+            for key in ("broker", "results", "scheduler", "stats", "generated_at", "last_execution"):
+                self.assertIn(key, data)
+        finally:
+            celery_lab.clear(other.pk)
+
+    def test_status_endpoint_errors_are_json(self):
+        self.assertEqual(self.client.post(CELERY_STATUS_URL).status_code, 405)
+        self.client.logout()
+        response = self.client.get(CELERY_STATUS_URL)
+        self.assertEqual((response.status_code, response.json()), (401, {"error": "Authentication required."}))
+        self.client.force_login(self.make_staff("celery_status_staff"))
+        response = self.client.get(CELERY_STATUS_URL)
+        self.assertEqual((response.status_code, response.json()), (403, {"error": "Superuser access only."}))
+
+    def test_page_and_status_escape_task_text(self):
+        task_id = str(uuid.uuid4())
+        celery_lab.create_record(self.staff.pk, task_id, "async", "<script>alert(1)</script>", "account.tasks.lab_slow_job")
+        celery_lab.mark_finished(task_id, "FAILURE", ValueError("<img src=x onerror=alert(1)>"))
+        page = self.client.get(CELERY_URL).content.decode()
+        self.assertNotIn("<script>alert(1)</script>", page)
+        self.assertNotIn("<img src=x", page)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", page)
+        js = (ACCOUNT_DIR / "static" / "bank" / "js" / "celery_lab.js").read_text()
+        for unsafe in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "document.write"):
+            self.assertNotIn(unsafe, js)
+
+
+@skipUnless(celery_redis_up(), CELERY_SKIP)
+@skipUnless(connection.vendor == "postgresql", CELERY_SKIP)
+@override_settings(CELERY_LAB_QUEUE=f"{TEST_CELERY_QUEUE}.auth")
+class CeleryLabAuthorizationTests(CeleryLabDataMixin, TransactionTestCase):
+    """Only ACTIVE SUPERUSERS may see, open or use the Celery Tasks Lab, its status API and its files."""
+
+    def setUp(self):
+        super().setUp()
+        self.ordinary = self.make_staff("celery_ordinary_staff")
+
+    def lab_keys(self, user):
+        client = celery_redis(settings.CELERY_RESULT_BACKEND)
+        try:
+            return list(client.scan_iter(match=f"{celery_lab.user_prefix(user.pk)}*"))
+        finally:
+            client.close()
+
+    def test_ordinary_staff_get_403_for_the_page_every_action_and_the_status_api(self):
+        self.client.force_login(self.ordinary)
+        response = self.client.get(CELERY_URL)
+        self.assertContains(response, "Superuser access only", status_code=403)
+        self.assertContains(response, "Celery Tasks Lab is limited to active superuser accounts", status_code=403)
+        self.assertNotContains(response, "Worker connection", status_code=403)
+        for action in celery_lab.ACTIONS + ("not-an-action",):
+            self.assertEqual(self.client.post(CELERY_URL, {"action": action}).status_code, 403, action)
+        for method in ("head", "put", "delete", "patch"):
+            self.assertEqual(getattr(self.client, method)(CELERY_URL).status_code, 403, method)
+        self.assertEqual(self.client.get(CELERY_STATUS_URL).status_code, 403)
+        self.assertNotIn("celery_lab_result", self.client.session)
+        self.assertEqual(self.lab_keys(self.ordinary), [])                  # nothing was sent or recorded
+
+    def test_link_is_hidden_from_ordinary_staff_and_shown_to_superusers(self):
+        self.client.force_login(self.ordinary)
+        labs = self.client.get(reverse("bank:labs"))
+        self.assertEqual(labs.status_code, 200)
+        self.assertNotContains(labs, CELERY_URL)
+        self.assertNotContains(labs, "Celery Background Tasks")
+        self.client.force_login(self.staff)
+        labs = self.client.get(reverse("bank:labs"))
+        self.assertContains(labs, f'href="{CELERY_URL}"')
+        self.assertContains(labs, 'href="/dashboard/labs/cache/"')          # the cache lab link is kept
+
+    def test_anonymous_inactive_and_non_staff_superusers_are_refused(self):
+        response = self.client.get(CELERY_URL)
+        self.assertEqual(response.status_code, 302)
+        self.assertIn("/login/", response["Location"])
+        inactive = get_user_model().objects.create_user("celery_inactive_admin", password=None, is_staff=True,
+                                                       is_superuser=True, is_active=False)
+        self.client.force_login(inactive)
+        for response in (self.client.get(CELERY_URL), self.client.post(CELERY_URL, {"action": "async"})):
+            self.assertIn(response.status_code, (302, 403))
+            self.assertNotContains(response, "Worker connection", status_code=response.status_code)
+        not_staff = get_user_model().objects.create_user("celery_superuser_not_staff", password=None,
+                                                        is_staff=False, is_superuser=True)
+        self.client.force_login(not_staff)
+        self.assertEqual(self.client.get(CELERY_URL).status_code, 403)
+        self.assertEqual(self.client.post(CELERY_URL, {"action": "async"}).status_code, 403)
+        self.assertEqual(self.client.get(CELERY_STATUS_URL).status_code, 403)
+        self.assertEqual(self.lab_keys(inactive) + self.lab_keys(not_staff), [])
+
+    def test_losing_superuser_status_takes_effect_on_the_next_request(self):
+        self.client.force_login(self.staff)
+        self.assertEqual(self.client.get(CELERY_URL).status_code, 200)
+        get_user_model().objects.filter(pk=self.staff.pk).update(is_superuser=False)
+        self.assertEqual(self.client.get(CELERY_URL).status_code, 403)
+        self.assertEqual(self.client.get(CELERY_STATUS_URL).status_code, 403)
+        self.assertEqual(self.client.post(CELERY_URL, {"action": "async"}).status_code, 403)
+
+    def test_receipts_are_private_to_their_owner(self):
+        task_id = str(uuid.uuid4())
+        celery_lab.create_record(self.staff.pk, task_id, "receipt", "Receipt", lab_tasks.lab_generate_receipt.name)
+        celery_lab.write_receipt(self.staff.pk, task_id, "LAB-000777", None)
+        url = f"/dashboard/labs/celery/receipts/{task_id}/"
+        self.client.force_login(self.staff)
+        self.assertEqual(self.client.get(url).status_code, 200)
+        self.assertEqual(self.client.post(url).status_code, 405)
+        for bad in ("../../etc/passwd", "not-a-task", str(uuid.uuid4())):
+            self.assertEqual(self.client.get(f"/dashboard/labs/celery/receipts/{bad}/").status_code, 404, bad)
+        other = get_user_model().objects.create_user("celery_admin_5", password=None, is_staff=True, is_superuser=True)
+        self.client.force_login(other)
+        self.assertEqual(self.client.get(url).status_code, 404)              # not even its existence is revealed
+        self.client.force_login(self.ordinary)
+        self.assertEqual(self.client.get(url).status_code, 403)
+        self.client.logout()
+        self.assertEqual(self.client.get(url).status_code, 302)
+
+    def test_cache_lab_keeps_its_own_403_wording(self):
+        self.client.force_login(self.ordinary)
+        self.assertContains(self.client.get("/dashboard/labs/cache/"),
+                            "the Redis Caching Lab is limited to active superuser accounts", status_code=403)
+
+
+@skipUnless(celery_redis_up(), CELERY_SKIP)
+@skipUnless(connection.vendor == "postgresql", CELERY_SKIP)
+@override_settings(CELERY_LAB_QUEUE=f"{TEST_CELERY_QUEUE}.layout", CELERY_LAB_SLOW_SECONDS=0.3)
+class CeleryLabLayoutTests(CeleryLabDataMixin, TransactionTestCase):
+    SIZES = [1440, 1024, 820, 390, 360]
+
+    def test_no_horizontal_overflow(self):
+        self.client.force_login(self.staff)
+        static_root = (ACCOUNT_DIR / "static").as_uri() + "/"
+        pages = {"empty": self.client.get(CELERY_URL)}
+        self.client.post(CELERY_URL, {"action": "states"})
+        pages["states"] = self.client.get(CELERY_URL)
+        self.client.post(CELERY_URL, {"action": "duplicate"})
+        pages["duplicate"] = self.client.get(CELERY_URL)
+        self.client.post(CELERY_URL, {"action": "broker_down"})
+        pages["broker_down"] = self.client.get(CELERY_URL)
+        with tempfile.TemporaryDirectory(prefix="celery-layout-") as folder:
+            paths = {}
+            for name, response in pages.items():
+                self.assertEqual(response.status_code, 200, name)
+                html = re.sub(r'<script src="/static/bank/js/(app|sounds|live|celery_lab)\.js"[^>]*></script>', "",
+                              response.content.decode())
+                path = Path(folder) / f"{name}.html"
+                path.write_text(html.replace('"/static/', f'"{static_root}'))
+                paths[name] = path
+            frames = "\n".join(f'<iframe data-page="{n}" data-width="{w}" width="{w}" height="900" src="{p.as_uri()}"></iframe>'
+                               for n, p in paths.items() for w in self.SIZES)
+            harness = Path(folder) / "harness.html"
+            harness.write_text(LAYOUT_HARNESS % {"frames": frames, "sizes": json.dumps(self.SIZES)})
+            results, tail = run_browser_harness(harness)
+        self.assertIsNotNone(results, tail)
+        self.assertEqual(len(results["layout"]), len(paths) * len(self.SIZES))
+        for item in results["layout"]:
+            self.assertLessEqual(item["overflow"], 1, item)

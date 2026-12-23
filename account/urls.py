@@ -28,6 +28,10 @@ urlpatterns = [
     path("dashboard/labs/", views.upcoming_view("labs"), name="labs"),
     # Step 14F.1: Redis Caching & Performance Lab (staff only, isolated data)
     path("dashboard/labs/cache/", views.cache_lab_view, name="cache_lab"),
+    # Step 14F.2: Celery Background Tasks & Scheduling Lab (active superusers only, synthetic tasks)
+    path("dashboard/labs/celery/", views.celery_lab_view, name="celery_lab"),
+    path("dashboard/labs/celery/status/", views.celery_lab_status, name="celery_lab_status"),
+    path("dashboard/labs/celery/receipts/<str:task_id>/", views.celery_lab_receipt, name="celery_lab_receipt"),
     # Single Room Chat history (staff-only JSON API)
     path("api/chat/history/", chat_views.chat_history, name="chat_history"),
     path("chat/", views.chat, name="chat"),

@@ -10,7 +10,7 @@
     <a class="btn btn-secondary" href="{% url 'bank:overview' %}">Back to overview</a>
   </div>
 </section>
-{% if labs and user.is_active and user.is_superuser %}{# Redis Caching Lab: superusers only (also enforced in the view) #}
+{% if labs and user.is_active and user.is_superuser %}{# Redis Caching and Celery labs: superusers only (also enforced in the views) #}
 <section class="card" aria-labelledby="available-labs-title">
   <h2 class="section-title" id="available-labs-title">Available now</h2>
   <div class="lab-grid">
@@ -20,6 +20,13 @@
       <strong>Redis Caching &amp; Performance</strong>
       <span class="muted small">Cache HIT and MISS, TTL, stale data, invalidation after COMMIT and PostgreSQL fallback, with measured timings.</span>
       <code class="lab-source">cache_lab · Redis database 1</code>
+    </a>
+    <a class="lab-card" href="{% url 'bank:celery_lab' %}">
+      <span class="icon-badge is-success"><svg class="icon" aria-hidden="true"><use href="#i-repeat"></use></svg></span>
+      <span class="lab-number">Lab 14F.2</span>
+      <strong>Celery Background Tasks &amp; Scheduling</strong>
+      <span class="muted small">Slow work moved to a worker: task states, retries with backoff, duplicate protection, on_commit() dispatch, Celery Beat and failure handling.</span>
+      <code class="lab-source">celery_lab · Redis databases 2 and 3</code>
     </a>
   </div>
 </section>

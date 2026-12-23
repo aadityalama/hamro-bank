@@ -34,6 +34,7 @@ A Django classroom project about keeping money correct when many things happen a
 | Staff login | Dashboard for staff users only, plus Django Admin |
 | Classroom demos | Terminal commands that show each concept on temporary data |
 | Redis Caching Lab | Interactive page with measured PostgreSQL and Redis timings, cache HIT and MISS, TTL, invalidation, rollback and Redis failure |
+| Celery Tasks Lab | Background jobs with a real Celery worker and Celery Beat: task states, retries with backoff, duplicate protection, `on_commit()` dispatch, a demo PDF receipt and failure handling |
 
 ### Pending
 
@@ -41,6 +42,8 @@ A Django classroom project about keeping money correct when many things happen a
 |---|---|
 | Practical Labs 1 to 6 | Not built as pages yet. The Practical Labs page lists them; use the [terminal demos](#classroom-demos) instead |
 | Caching the banking dashboard | Not done on purpose. Only the Redis Caching Lab uses the cache |
+| Background banking jobs | Not done on purpose. Only the Celery Tasks Lab uses Celery; money operations stay in the web request |
+| Transactional outbox | Explained in the Celery Tasks Lab, not built |
 | Security review | Planned: production settings, stricter login protection |
 | Token (JWT) login | Not included. The project uses Django's session login |
 
@@ -50,7 +53,8 @@ A Django classroom project about keeping money correct when many things happen a
 |---|---|
 | Python 3.14, Django 6.1 | Web application (Django 6.1 needs Python 3.12 or newer) |
 | PostgreSQL 18 | Main database, needed for real row locking |
-| Redis 8 | Database 0: live events between processes. Database 1: the cache for the caching lab |
+| Redis 8 | Database 0: live events between processes. Database 1: the cache for the caching lab. Databases 2 and 3: Celery's task queue and task results |
+| Celery 5.7 | Background worker and Celery Beat scheduler for the Celery Tasks Lab |
 | Django Channels, Daphne | WebSockets and the development server |
 | HTML, CSS, plain JavaScript | Dashboard, with no front-end framework |
 
@@ -63,13 +67,15 @@ hamro-bank/
 ├── manage.py
 ├── requirements.txt
 ├── .env.example            Example settings (placeholders only)
-├── bankpractice/           Project settings, URLs, ASGI setup, test runner
+├── bankpractice/           Project settings, URLs, ASGI setup, Celery app (celery.py), test runner
 └── account/                The banking application
     ├── models.py           Account, Transaction, IdempotencyRecord, ChatMessage
     ├── services.py         Deposit, withdraw, transfer: the only code that moves dashboard money
     ├── operations.py       Form tokens, idempotency keys, receipts
     ├── race_lab.py         A deliberately unsafe withdrawal, for teaching
     ├── cache_lab.py        Redis Caching Lab (temporary demo data, lab cache keys only)
+    ├── celery_lab.py       Celery Tasks Lab: demos, task tracking, status, demo PDF receipt
+    ├── tasks.py            Celery tasks (synthetic data only) and worker signal handlers
     ├── f_expression_lab.py F expression examples
     ├── notifications.py    Builds and sends live banking events
     ├── consumers.py        Banking WebSocket
@@ -134,6 +140,11 @@ Open `.env`, paste the generated text as `DJANGO_SECRET_KEY`, and fill in the da
 | `CACHE_BACKEND` | `redis` (Django's built-in Redis cache), or `memory` to run the caching lab without Redis |
 | `CACHE_REDIS_URL`, `CACHE_KEY_PREFIX` | The cache's own Redis database (must differ from `REDIS_URL`) and key prefix |
 | `CACHE_LAB_TTL`, `CACHE_SOCKET_TIMEOUT` | How long a cached value lives, and how quickly an unreachable Redis gives up (seconds) |
+| `CELERY_BROKER_URL`, `CELERY_RESULT_BACKEND` | Celery's task queue (Redis database 2) and task results (database 3). Both must differ from `REDIS_URL` and `CACHE_REDIS_URL` |
+| `CELERY_KEY_PREFIX`, `CELERY_TASK_DEFAULT_QUEUE` | Prefix of every Celery key (must end with `:`) and the queue name |
+| `CELERY_RESULT_EXPIRES`, `CELERY_TASK_TIME_LIMIT`, `CELERY_TASK_SOFT_TIME_LIMIT` | How long results are kept, and the hard and soft time limits per task (seconds) |
+| `CELERY_LAB_PREFIX`, `CELERY_LAB_TTL` | Prefix and lifetime of the Celery lab's task records |
+| `CELERY_LAB_SLOW_SECONDS`, `CELERY_LAB_BEAT_SECONDS` | Length of the simulated slow job, and how often Celery Beat sends the lab's scheduled task |
 
 ### 5. Create the tables, a login and sample accounts
 
@@ -155,6 +166,17 @@ python manage.py runserver 127.0.0.1:8001
 - Admin: <http://127.0.0.1:8001/admin/>
 
 The dashboard accepts staff users only. To add another one, create the user in Admin and tick **Staff status**.
+
+### 7. Start the Celery worker and scheduler (optional, for the Celery Tasks Lab)
+
+Run each command in its own terminal, in the project folder, with the virtual environment active:
+
+```bash
+celery -A bankpractice worker --loglevel=info --concurrency=2
+celery -A bankpractice beat --loglevel=info
+```
+
+Stop them with Ctrl+C. Run only one Beat at a time. Everything else works without them; the Celery lab then shows "No worker" and "Not detected" and its tasks wait in the queue.
 
 ## How it works
 
@@ -256,6 +278,39 @@ On one computer, Redis answers in well under a millisecond, so the speed-up most
 
 These are the figures from one run on the development computer. Each run measures again, so your numbers will differ.
 
+### Celery background tasks
+
+Open **Practical Labs → Celery Background Tasks & Scheduling** (`/dashboard/labs/celery/`). Like the caching lab, it is for **active superusers** only, and so are its status API and its downloads.
+
+```text
+browser ──POST──▶ Django view ──task message──▶ Redis db 2 (broker) ──▶ Celery worker
+                      ▲                                                     │
+                      └──── status API ◀── Redis db 3 (results + lab records) ◀┘
+Celery Beat ──every 30 s──▶ Redis db 2                        PostgreSQL: banking data, untouched
+```
+
+| Button | What you see |
+|---|---|
+| 1–3. Synchronous, with Celery, compare | The request response time with and without Celery, measured separately from the total completion time |
+| 4. Task states | PENDING, STARTED, RETRY, SUCCESS and FAILURE, updating by themselves |
+| 5. PDF receipt | A worker builds a one-page PDF with invented values; only its owner can download it |
+| 6. Retry with backoff | Automatic retries after 1, 2 and 4 seconds (doubling, capped) |
+| 7. Duplicate protection | One task for three identical requests, and a redelivered copy that changes nothing |
+| 8–9. Dispatch after commit, rollback | The `on_commit()` task finds its transaction committed; a task sent inside the transaction finds it still running, or rolled back |
+| 10. Scheduled task | Celery Beat sends the lab task on a timetable; ticks are recorded only while you switch it on (10 minutes at most) |
+| 11. Broker or worker unavailable | A committed change whose follow-up task cannot be sent (reported honestly), and a task waiting in a queue no worker reads |
+| 12. Clear lab history | Deletes only your task records, their results, your queue keys and your files |
+
+**Safety rules:**
+- Deposits, withdrawals, transfers and balance updates never go through Celery. They stay in the web request, in a PostgreSQL transaction with row locks and idempotency records.
+- Tasks use synthetic data only and never read or change accounts, transactions or idempotency records. No real email or SMS is sent.
+- Celery uses Redis databases 2 and 3, with every key under `hamro_bank:celery:`; the lab's records use `hamro_bank:celerylab` and expire. Nothing runs `FLUSHDB` or `FLUSHALL`.
+- Tasks and results use JSON only, with time limits and result expiry.
+- Every count and state on the page comes from Celery itself: worker signals, the result backend, a real worker ping and the time Beat last sent its task.
+- Demo PDFs are saved in `var/celery_lab/` (ignored by Git), outside the static folders.
+
+**Why `on_commit()` is not enough on its own.** `transaction.on_commit()` stops tasks from running before COMMIT or after a rollback. But if Redis is down at that moment, or the process stops right after COMMIT, the data is saved and the task is lost. The lab shows this case. The usual fix is a *transactional outbox*: save the job in a database table in the same transaction, and let a separate relay send it to Celery.
+
 ## Classroom demos
 
 Each command uses its own temporary data and removes it afterwards.
@@ -279,7 +334,9 @@ python manage.py check
 python manage.py test --noinput
 ```
 
-The suite has 384 tests. PostgreSQL and Redis must be running. Tests use a separate temporary database and their own Redis keys, so your data is not touched. The JavaScript tests need Google Chrome and are skipped if it is not installed.
+The suite has 430 tests. PostgreSQL and Redis must be running. Tests use a separate temporary database and their own Redis keys, so your data is not touched. The JavaScript tests need Google Chrome and are skipped if it is not installed.
+
+The Celery tests start their own real Celery worker and Beat processes. These use a test-only queue, test-only Redis keys and the test database, and are stopped at the end. You do not need to start a worker yourself to run the tests.
 
 ## Limitations
 
@@ -290,4 +347,6 @@ The suite has 384 tests. PostgreSQL and Redis must be running. Tests use a separ
 - Live notifications are best-effort and kept only in the browser tab. Transaction History is the permanent record.
 - SQLite can show the pages, but it does not support the row locking this project teaches.
 - `race_lab.py` contains unsafe code on purpose. Never use it as an example of how to move money.
+- The Celery lab's task history is kept for one hour per user. Its worker check waits half a second for replies, so the page refreshes a little more slowly when no worker runs.
+- The Celery lab sends a task after COMMIT, but has no transactional outbox, so a task can still be lost if Redis fails at that moment (the lab demonstrates this).
 - The caching lab measures one computer with Redis and PostgreSQL on the same machine; real networks add latency to both. The lab's statistics are kept per staff session, not shared.

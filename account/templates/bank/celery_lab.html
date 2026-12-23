@@ -1,0 +1,210 @@
+{% extends "bank/base.html" %}
+{% load static %}
+{% block content %}
+<div class="celery-lab" data-celery-lab data-status-url="{% url 'bank:celery_lab_status' %}" data-result-expires="{{ result_expires }}">
+<section class="card cache-intro" aria-labelledby="celery-lab-title">
+  <div class="section-head">
+    <div>
+      <p class="eyebrow">Practical Lab 14F.2</p>
+      <h2 id="celery-lab-title">Celery Background Tasks &amp; Scheduling Lab</h2>
+    </div>
+    <a class="link" href="{% url 'bank:labs' %}"><svg class="icon icon-sm" aria-hidden="true"><use href="#i-arrow-left"></use></svg> All labs</a>
+  </div>
+  <p class="muted">Move slow work out of the web request and into a Celery worker, then watch task states, retries, duplicates, transactions and the scheduler. Every figure below is measured or reported by Celery itself; the page refreshes it every few seconds.</p>
+  <p class="note small">Safe by design: the tasks use synthetic data only (a simulated slow job, a demo PDF receipt, a counter). Deposits, withdrawals, transfers and balances never go through Celery, and no real email or SMS is sent.</p>
+</section>
+
+<section class="cache-stats celery-stats" aria-label="Celery lab measurements" aria-live="off">
+  <article class="card stat-card" data-celery-metric="worker">
+    <div class="stat-top"><span class="icon-badge {% if snap.worker.online %}is-success{% else %}is-error{% endif %}" data-badge><svg class="icon" aria-hidden="true"><use href="#i-radio"></use></svg></span><span class="muted">Worker connection</span></div>
+    {% if snap.worker.online %}
+      <p class="stat-value cache-ok" data-value>Online ({{ snap.worker.online }})</p>
+      <p class="muted small" data-detail>{{ snap.worker.names|join:", " }} · ping round {{ snap.worker.ms }} ms</p>
+    {% else %}
+      <p class="stat-value cache-bad" data-value>No worker</p>
+      <p class="muted small" data-detail>{% if snap.worker.error %}Ping failed ({{ snap.worker.error }}).{% else %}No worker replied within 0.5 s.{% endif %} Tasks wait in the queue until one starts.</p>
+    {% endif %}
+  </article>
+  <article class="card stat-card" data-celery-metric="broker">
+    <div class="stat-top"><span class="icon-badge {% if snap.broker.ok %}is-success{% else %}is-error{% endif %}" data-badge><svg class="icon" aria-hidden="true"><use href="#i-layers"></use></svg></span><span class="muted">Broker connection</span></div>
+    <p class="stat-value {% if snap.broker.ok %}cache-ok{% else %}cache-bad{% endif %}" data-value>{% if snap.broker.ok %}Connected{% else %}Unavailable{% endif %}</p>
+    <p class="muted small" data-detail>{% if snap.broker.ok %}Redis database {{ snap.broker.db }} · prefix <code>{{ snap.broker.prefix }}</code> · ping {{ snap.broker.ms }} ms · {{ snap.broker.waiting }} waiting in queue <code>{{ snap.broker.queue }}</code>{% else %}{{ snap.broker.error }}: tasks cannot be sent.{% endif %}</p>
+  </article>
+  <article class="card stat-card" data-celery-metric="results">
+    <div class="stat-top"><span class="icon-badge {% if snap.results.ok %}is-success{% else %}is-error{% endif %}" data-badge><svg class="icon" aria-hidden="true"><use href="#i-inbox"></use></svg></span><span class="muted">Result backend</span></div>
+    <p class="stat-value {% if snap.results.ok %}cache-ok{% else %}cache-bad{% endif %}" data-value>{% if snap.results.ok %}Connected{% else %}Unavailable{% endif %}</p>
+    <p class="muted small" data-detail>{% if snap.results.ok %}Redis database {{ snap.results.db }} · results expire after {{ result_expires }} s · ping {{ snap.results.ms }} ms{% else %}{{ snap.results.error }}: states cannot be read.{% endif %}</p>
+  </article>
+  <article class="card stat-card" data-celery-metric="pending">
+    <div class="stat-top"><span class="icon-badge is-warning"><svg class="icon" aria-hidden="true"><use href="#i-clock"></use></svg></span><span class="muted">Pending tasks</span></div>
+    <p class="stat-value" data-value>{{ snap.counts.pending }}</p><p class="muted small" data-detail>Queued, not started yet</p>
+  </article>
+  <article class="card stat-card" data-celery-metric="running">
+    <div class="stat-top"><span class="icon-badge is-primary"><svg class="icon" aria-hidden="true"><use href="#i-zap"></use></svg></span><span class="muted">Running tasks</span></div>
+    <p class="stat-value" data-value>{{ snap.counts.running }}</p><p class="muted small" data-detail>STARTED on a worker right now</p>
+  </article>
+  <article class="card stat-card" data-celery-metric="succeeded">
+    <div class="stat-top"><span class="icon-badge is-success"><svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg></span><span class="muted">Completed tasks</span></div>
+    <p class="stat-value" data-value>{{ snap.counts.succeeded }}</p><p class="muted small" data-detail>Finished with SUCCESS</p>
+  </article>
+  <article class="card stat-card" data-celery-metric="failed">
+    <div class="stat-top"><span class="icon-badge is-error"><svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg></span><span class="muted">Failed tasks</span></div>
+    <p class="stat-value" data-value>{{ snap.counts.failed }}</p><p class="muted small" data-detail>FAILURE · {{ snap.counts.not_queued }} not queued · {{ snap.counts.revoked }} expired or revoked</p>
+  </article>
+  <article class="card stat-card" data-celery-metric="retried">
+    <div class="stat-top"><span class="icon-badge is-warning"><svg class="icon" aria-hidden="true"><use href="#i-repeat"></use></svg></span><span class="muted">Retried tasks</span></div>
+    <p class="stat-value" data-value>{{ snap.counts.retried_tasks }}</p><p class="muted small" data-detail>{{ snap.counts.retries }} retr{{ snap.counts.retries|pluralize:"y,ies" }} in total · {{ snap.counts.retry_waiting }} waiting to retry</p>
+  </article>
+  <article class="card stat-card" data-celery-metric="scheduler">
+    <div class="stat-top"><span class="icon-badge {% if snap.scheduler.running %}is-success{% else %}is-error{% endif %}" data-badge><svg class="icon" aria-hidden="true"><use href="#i-clock"></use></svg></span><span class="muted">Scheduler (Celery Beat)</span></div>
+    <p class="stat-value {% if snap.scheduler.running %}cache-ok{% else %}cache-bad{% endif %}" data-value>{% if snap.scheduler.running %}Running{% else %}Not detected{% endif %}</p>
+    <p class="muted small" data-detail>{% if snap.scheduler.last_sent_age is not None %}Last schedule sent {{ snap.scheduler.last_sent_age }} s ago{% else %}No schedule sent recently{% endif %} (every {{ beat_seconds|floatformat:"-1" }} s) · lab schedule {% if snap.scheduler.enabled_for %}ON for {{ snap.scheduler.enabled_for }}{% else %}OFF{% endif %} · {{ snap.scheduler.ticks }} tick{{ snap.scheduler.ticks|pluralize }} recorded for you</p>
+  </article>
+  <article class="card stat-card" data-celery-metric="execution">
+    <div class="stat-top"><span class="icon-badge"><svg class="icon" aria-hidden="true"><use href="#i-function"></use></svg></span><span class="muted">Task execution time</span></div>
+    <p class="stat-value" data-value>{% if snap.last_execution %}{{ snap.last_execution.ms }} ms{% else %}—{% endif %}</p>
+    <p class="muted small" data-detail>{% if snap.last_execution %}Latest finished task: {{ snap.last_execution.label }}{% else %}Measured on the worker when a task finishes{% endif %}</p>
+  </article>
+  <article class="card stat-card" data-celery-metric="request">
+    <div class="stat-top"><span class="icon-badge"><svg class="icon" aria-hidden="true"><use href="#i-arrow-right"></use></svg></span><span class="muted">Request response time</span></div>
+    <p class="stat-value" data-value>{% if stats.last_request_ms is not None %}{{ stats.last_request_ms }} ms{% else %}—{% endif %}</p>
+    <p class="muted small" data-detail>{% if stats.last_action %}Your last demo request: {{ stats.last_action }}{% else %}Measured on the server for each demo you run{% endif %}</p>
+  </article>
+  <article class="card stat-card" data-celery-metric="comparison">
+    <div class="stat-top"><span class="icon-badge is-success"><svg class="icon" aria-hidden="true"><use href="#i-repeat"></use></svg></span><span class="muted">Performance comparison</span></div>
+    <p class="stat-value" data-value>{% if stats.speedup %}{{ stats.speedup }}x sooner{% else %}—{% endif %}</p>
+    <p class="muted small" data-detail>{% if stats.sync_request_ms and stats.async_request_ms %}Page returned in {{ stats.async_request_ms }} ms with Celery vs {{ stats.sync_request_ms }} ms without{% else %}Run both, or press “Compare”{% endif %}</p>
+  </article>
+</section>
+
+<section class="card" aria-labelledby="lab-controls-title">
+  <h2 class="section-title" id="lab-controls-title">Run the practical</h2>
+  <form method="post" class="cache-controls celery-controls" data-celery-form>
+    {% csrf_token %}
+    <fieldset class="cache-group">
+      <legend>Request vs background</legend>
+      <button class="btn btn-secondary" name="action" value="sync">1. Run slow task synchronously</button>
+      <button class="btn btn-primary" name="action" value="async">2. Run slow task with Celery</button>
+      <button class="btn btn-secondary" name="action" value="compare">3. Compare response times</button>
+    </fieldset>
+    <fieldset class="cache-group">
+      <legend>Task lifecycle</legend>
+      <button class="btn btn-secondary" name="action" value="states">4. Show task states</button>
+      <button class="btn btn-secondary" name="action" value="receipt">5. Generate PDF receipt</button>
+      <button class="btn btn-secondary" name="action" value="retry">6. Retry with backoff</button>
+      <button class="btn btn-secondary" name="action" value="duplicate">7. Duplicate protection</button>
+    </fieldset>
+    <fieldset class="cache-group">
+      <legend>Transactions</legend>
+      <button class="btn btn-secondary" name="action" value="on_commit">8. Dispatch after commit</button>
+      <button class="btn btn-secondary" name="action" value="rollback">9. Rollback: no dispatch</button>
+    </fieldset>
+    <fieldset class="cache-group">
+      <legend>Scheduling</legend>
+      <button class="btn btn-secondary" name="action" value="beat_start">10. Start scheduled task</button>
+      <button class="btn btn-ghost" name="action" value="beat_stop">Stop scheduled task</button>
+    </fieldset>
+    <fieldset class="cache-group">
+      <legend>Failures</legend>
+      <button class="btn btn-secondary" name="action" value="broker_down">11a. Simulate broker unavailable</button>
+      <button class="btn btn-secondary" name="action" value="worker_down">11b. Simulate worker unavailable</button>
+    </fieldset>
+    <fieldset class="cache-group">
+      <legend>Housekeeping</legend>
+      <button class="btn btn-ghost" name="action" value="clear">12. Clear lab history</button>
+    </fieldset>
+  </form>
+  <p class="muted small" data-celery-busy role="status" aria-live="polite">The slow task takes {{ slow_seconds|floatformat:"-1" }} s. Demos 1, 3 and 8 make the page wait on purpose (about 2–3 s).</p>
+</section>
+
+<section class="card" id="lab-result" aria-labelledby="lab-result-title" tabindex="-1">
+  <h2 class="section-title" id="lab-result-title">{% if result %}Result: {{ result.title }}{% else %}Result{% endif %}</h2>
+  {% if result %}
+    <div class="alert {% if result.passed is False %}alert-warning{% else %}alert-success{% endif %}" role="status">
+      <svg class="icon" aria-hidden="true"><use href="#i-{% if result.passed is False %}alert{% else %}check{% endif %}"></use></svg>
+      <span>{{ result.summary }}</span>
+    </div>
+    <p class="muted small">This request took {{ result.request_ms }} ms on the server.</p>
+    {% if result.steps %}
+      <div class="table-scroll">
+        <table class="history-table cache-table celery-table" data-celery-steps>
+          <thead><tr><th scope="col">Step</th><th scope="col">State</th><th scope="col">Task</th><th scope="col" class="num">Send time</th><th scope="col" class="num">Execution</th><th scope="col" class="num">Total</th><th scope="col">Result</th></tr></thead>
+          <tbody>
+            {% for step in result.steps %}
+              {% firstof step.live.state step.state as state %}
+              <tr{% if step.task_id %} data-task-id="{{ step.task_id }}"{% endif %}>
+                <td class="cache-step">{{ step.label }}{% if step.note %}<span class="muted small celery-note">{{ step.note }}</span>{% endif %}</td>
+                <td class="cache-outcome" data-label="State"><span class="celery-badge is-{{ state|lower|cut:' ' }}" data-field="state">{{ state }}</span>{% if step.error %}<span class="muted small cache-error">{{ step.error }}</span>{% endif %}</td>
+                <td data-label="Task">{% if step.task_id %}<code>{{ step.task_id|slice:":8" }}</code>{% else %}—{% endif %}</td>
+                <td class="num" data-label="Send time">{% if step.dispatch_ms is not None %}{{ step.dispatch_ms }} ms{% elif step.request_ms %}{{ step.request_ms }} ms{% else %}—{% endif %}</td>
+                <td class="num" data-label="Execution" data-field="runtime">{% if step.live.runtime_ms is not None and step.live %}{{ step.live.runtime_ms }} ms{% elif step.exec_ms %}{{ step.exec_ms }} ms{% else %}—{% endif %}</td>
+                <td class="num" data-label="Total" data-field="total">{% if step.live.total_ms is not None and step.live %}{{ step.live.total_ms }} ms{% elif step.total_ms %}{{ step.total_ms }} ms{% else %}—{% endif %}</td>
+                <td data-label="Result" data-field="result" class="celery-result">{% if step.live.download %}<a class="link" href="{{ step.live.download }}">Download PDF</a> {% endif %}{% if step.live.error %}{{ step.live.error }}{% elif step.live.result %}{{ step.live.result }}{% else %}—{% endif %}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% endif %}
+  {% else %}
+    <p class="muted">Press a button above. Each demo lists its tasks here, and their state updates by itself as the worker runs them.</p>
+  {% endif %}
+</section>
+
+<section class="card" aria-labelledby="celery-tasks-title">
+  <div class="section-head">
+    <h2 class="section-title" id="celery-tasks-title">Your recent lab tasks</h2>
+    <span class="muted small" data-celery-updated>Updated {{ snap.generated_at|slice:"11:19" }} UTC</span>
+  </div>
+  {% if snap.tracking_error %}<p class="note small">Task tracking is unavailable ({{ snap.tracking_error }}).</p>{% endif %}
+  <div class="table-scroll">
+    <table class="history-table cache-table celery-table" data-celery-tasks>
+      <thead><tr><th scope="col">What</th><th scope="col">State</th><th scope="col">Task</th><th scope="col" class="num">Retries</th><th scope="col" class="num">Execution</th><th scope="col" class="num">Total</th><th scope="col">Result</th></tr></thead>
+      <tbody>
+        {% for task in snap.tasks %}
+          <tr data-task-id="{{ task.id }}">
+            <td class="cache-step">{{ task.label }}<span class="muted small celery-note">{{ task.task }} · queued {{ task.queued_at|slice:"11:19" }} UTC</span></td>
+            <td class="cache-outcome" data-label="State"><span class="celery-badge is-{{ task.state|lower }}">{{ task.state }}</span></td>
+            <td data-label="Task"><code>{{ task.short }}</code></td>
+            <td class="num" data-label="Retries">{{ task.retries }}{% if task.countdowns %} <span class="muted small">(waited {{ task.countdowns|join:", " }} s)</span>{% endif %}</td>
+            <td class="num" data-label="Execution">{% if task.runtime_ms is not None %}{{ task.runtime_ms }} ms{% else %}—{% endif %}</td>
+            <td class="num" data-label="Total">{% if task.total_ms is not None %}{{ task.total_ms }} ms{% else %}—{% endif %}</td>
+            <td data-label="Result" class="celery-result">{% if task.download %}<a class="link" href="{{ task.download }}">Download PDF</a> {% endif %}{% if task.error %}{{ task.error }}{% elif task.result %}{{ task.result }}{% else %}—{% endif %}</td>
+          </tr>
+        {% empty %}
+          <tr class="celery-empty"><td colspan="7" class="muted">No lab tasks yet. Tasks you send appear here for {{ lab_ttl }} s.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <p class="muted small">Only tasks you sent from this lab are listed. States come from Celery's worker signals and result backend; nothing is estimated.</p>
+</section>
+
+<section class="card" aria-labelledby="celery-run-title">
+  <h2 class="section-title" id="celery-run-title">Start the worker and the scheduler</h2>
+  <p class="muted">Run each command in its own terminal, in the project folder. Both connect only to Redis and PostgreSQL on this computer.</p>
+  <pre class="celery-command"><code>myenv/bin/celery -A bankpractice worker --loglevel=info --concurrency=2</code></pre>
+  <pre class="celery-command"><code>myenv/bin/celery -A bankpractice beat --loglevel=info</code></pre>
+  <p class="muted small">Stop either with Ctrl+C (a worker finishes its current task first). Run only one Beat at a time, or every schedule is sent twice.</p>
+</section>
+
+<section class="card" aria-labelledby="celery-learn-title">
+  <h2 class="section-title" id="celery-learn-title">What each demo teaches</h2>
+  <div class="cache-learn">
+    <details><summary>1–3. Synchronous vs asynchronous</summary><p>Run synchronously, the slow job blocks the request: the page waits about {{ slow_seconds|floatformat:"-1" }} s. With Celery the view only puts a message on the queue (a few milliseconds) and a worker does the slow part. The request response time drops sharply, but the total completion time stays about the same: Celery moves the waiting, it does not remove it.</p></details>
+    <details><summary>4. Task states</summary><p>PENDING: queued, or unknown (Celery cannot tell the difference). STARTED: a worker is running it (reported because <code>task_track_started</code> is on). RETRY: it failed and will run again later. SUCCESS and FAILURE are final. Results stay in Redis database 3 for {{ result_expires }} s.</p></details>
+    <details><summary>5. Background file generation</summary><p>The worker builds a one-page PDF with invented values and saves it outside the static folders. The download link checks that you are an active superuser and the owner of that task.</p></details>
+    <details><summary>6. Retry with bounded exponential backoff</summary><p>A temporary error should be retried, but not hammered. The task uses <code>autoretry_for</code> with <code>retry_backoff=1</code>, <code>retry_backoff_max=4</code> and <code>max_retries=4</code>: it waits 1, 2, then 4 s. Only retry errors that are safe to repeat.</p></details>
+    <details><summary>7. Duplicate protection and idempotency</summary><p>Celery delivers a message at least once, so a task can run twice (after a crash, a retry or a double click). The first guard sends one task per job: a fixed task id plus Redis <code>SET NX</code>. The second guard is inside the task: it records that the job is done in the same atomic Redis step as the side effect, so a second copy changes nothing.</p></details>
+    <details><summary>8. transaction.on_commit()</summary><p>Send a task only after the data it needs is committed: <code>transaction.on_commit(lambda: task.delay(...))</code>. A task sent inside an open transaction can start before COMMIT and read old data. The demo shows this: the task asks PostgreSQL for the status of the transaction that sent it.</p></details>
+    <details><summary>9. Rollback</summary><p>When a transaction rolls back, Django throws its on_commit() callbacks away, so no task is sent. A task sent inside the transaction is already in the queue and runs anyway, for a change that never happened.</p></details>
+    <details><summary>10. Scheduling with Celery Beat</summary><p>Beat is a separate process that sends tasks on a timetable (here every {{ beat_seconds|floatformat:"-1" }} s). A worker runs them like any other task. The lab task only records a tick while you have switched it on, and it switches itself off after {{ switch_minutes }} minutes.</p></details>
+    <details><summary>11. Broker failures and the transactional outbox</summary><p>on_commit() has limits. If the broker is down at that moment, or the process crashes just after COMMIT, the data is saved but the task is lost. The page must not report the saved change as failed. The reliable fix is a transactional outbox: write the job to an outbox table in the same database transaction, and let a separate relay send it to Celery and mark it sent.</p></details>
+    <details><summary>11b. Worker unavailable</summary><p>The broker keeps a task until a worker takes it. With no worker, the task stays PENDING. An <code>expires</code> time stops a worker started much later from running a stale job.</p></details>
+    <details><summary>12. Safe settings used here</summary><p>JSON serialization only (never pickle), a {{ soft_time_limit }} s soft and {{ time_limit }} s hard time limit per task, results that expire, prefetch of one task per worker process, and short Redis timeouts. Every Celery key starts with its own prefix in its own Redis databases (2 and 3), apart from Channels (0) and the cache (1).</p></details>
+  </div>
+  <p class="note small">Banking rule kept in this project: deposits, withdrawals and transfers run inside the web request in a PostgreSQL transaction with row locks and idempotency records. They are never queued in Celery, and PostgreSQL stays the source of truth.</p>
+</section>
+</div>
+{% endblock %}
+{% block scripts %}<script src="{% static 'bank/js/celery_lab.js' %}" defer></script>{% endblock %}

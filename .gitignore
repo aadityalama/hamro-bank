@@ -60,3 +60,8 @@ cookies*.txt
 .vscode/
 .idea/
 .claude/
+
+# Celery: generated lab files (demo PDF receipts) and the Beat schedule state
+var/
+celerybeat-schedule*
+celerybeat.pid

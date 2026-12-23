@@ -11,16 +11,18 @@ import logging
 from functools import wraps
 from urllib.parse import urlencode
 
+from django.conf import settings
 from django.contrib.auth import views as auth_views
 from django.contrib.auth.views import redirect_to_login
 from django.core.paginator import Paginator
-from django.http import HttpResponseNotAllowed, HttpResponseRedirect, JsonResponse
+from django.http import FileResponse, Http404, HttpResponseNotAllowed, HttpResponseRedirect, JsonResponse
 from django.shortcuts import get_object_or_404, render
 from django.urls import reverse
 from django.utils import timezone
 from django.views.decorators.cache import never_cache
 
 from . import cache_lab as lab
+from . import celery_lab
 from . import dashboard, history, operations, services
 from .consumers import is_allowed_user
 from .forms import DepositForm, StaffAuthenticationForm, TransferForm, WithdrawalForm
@@ -43,20 +45,33 @@ def staff_required(view):
     return wrapper
 
 
-def superuser_required(view):
-    """Staff pages that only ACTIVE SUPERUSERS may open or post to (Step 14F.1 Redis Caching Lab).
-    Runs after staff_required, so anonymous users go to the login page and non-staff see the 403 page.
-    The check reads the user from the database on every request: removing superuser status takes effect at once."""
+def is_lab_superuser(user):
+    return bool(user.is_authenticated and is_allowed_user(user) and user.is_active and user.is_superuser)
+
+
+def _superuser_gate(view, message):
     @staff_required
     @wraps(view)
     def wrapper(request, *args, **kwargs):
         if not (request.user.is_active and request.user.is_superuser):
             return render(request, "bank/forbidden.html", {
                 "forbidden_title": "Superuser access only",
-                "forbidden_message": "the Redis Caching Lab is limited to active superuser accounts.",
+                "forbidden_message": message,
             }, status=403)
         return view(request, *args, **kwargs)
     return wrapper
+
+
+def superuser_required(view):
+    """Staff pages that only ACTIVE SUPERUSERS may open or post to (Step 14F.1 Redis Caching Lab).
+    Runs after staff_required, so anonymous users go to the login page and non-staff see the 403 page.
+    The check reads the user from the database on every request: removing superuser status takes effect at once."""
+    return _superuser_gate(view, "the Redis Caching Lab is limited to active superuser accounts.")
+
+
+def celery_superuser_required(view):
+    """The same rule for the Celery Tasks Lab (Step 14F.2)."""
+    return _superuser_gate(view, "the Celery Tasks Lab is limited to active superuser accounts.")
 
 
 def page(request, template, nav, title, **context):
@@ -431,3 +446,85 @@ def cache_lab_view(request):
                 backend=lab.backend_description(), ttl=lab.lab_ttl(), stats=stats, hit_rate=lab.hit_rate(stats),
                 result=request.session.get(LAB_RESULT_KEY), demo_rows=lab.DEMO_ROWS,
                 expiry_ttl=lab.EXPIRY_DEMO_TTL, compare_runs=lab.COMPARE_RUNS)
+
+
+# ---------------------------------------------------------------------------
+# Step 14F.2: Celery Background Tasks & Scheduling Lab (synthetic tasks, lab-scoped tracking)
+# ---------------------------------------------------------------------------
+
+CELERY_STATS_KEY = "celery_lab_stats"
+CELERY_RESULT_KEY = "celery_lab_result"
+
+
+def _celery_stats(request):
+    return {**celery_lab.empty_stats(), **request.session.get(CELERY_STATS_KEY, {})}
+
+
+def _attach_live_rows(result, rows):
+    """Give each step of the last result the current state of its task (by task id, the user's own tasks only)."""
+    if not result:
+        return result
+    by_id = {row["id"]: row for row in rows}
+    for step in result.get("steps", []):
+        step["live"] = by_id.get(step.get("task_id"))
+    return result
+
+
+@celery_superuser_required
+def celery_lab_view(request):
+    if request.method == "POST":
+        action = request.POST.get("action", "")
+        if action not in celery_lab.ACTIONS:
+            return render(request, "bank/forbidden.html", status=400)
+        result = celery_lab.run(action, request.user.pk)
+        stats = celery_lab.empty_stats() if action == "clear" else _celery_stats(request)
+        request.session[CELERY_STATS_KEY] = celery_lab.update_stats(stats, result)
+        request.session[CELERY_RESULT_KEY] = result
+        return HttpResponseRedirect(reverse("bank:celery_lab") + "#lab-result")  # POST-Redirect-GET
+    if request.method not in ("GET", "HEAD"):
+        return HttpResponseNotAllowed(["GET", "POST"])
+    snapshot = celery_lab.snapshot(request.user.pk)
+    result = _attach_live_rows(request.session.get(CELERY_RESULT_KEY), snapshot["tasks"])
+    return page(request, "bank/celery_lab.html", "labs", "Celery Tasks Lab", snap=snapshot, stats=_celery_stats(request),
+                result=result, slow_seconds=settings.CELERY_LAB_SLOW_SECONDS,
+                beat_seconds=settings.CELERY_LAB_BEAT_SECONDS,
+                result_expires=settings.CELERY_RESULT_EXPIRES,
+                time_limit=settings.CELERY_TASK_TIME_LIMIT,
+                soft_time_limit=settings.CELERY_TASK_SOFT_TIME_LIMIT,
+                lab_ttl=celery_lab.ttl(), switch_minutes=celery_lab.BEAT_SWITCH_SECONDS // 60)
+
+
+@never_cache
+def celery_lab_status(request):
+    """GET /dashboard/labs/celery/status/ - live lab figures as JSON, for the lab page. Active superusers only;
+    only the requesting user's own tasks are listed. Errors come back as JSON, not redirects."""
+    if request.method not in ("GET", "HEAD"):
+        return _api_error(405, "Only GET is allowed.", Allow="GET")
+    if not request.user.is_authenticated:
+        return _api_error(401, "Authentication required.")
+    if not is_lab_superuser(request.user):
+        return _api_error(403, "Superuser access only.")
+    data = celery_lab.snapshot(request.user.pk)
+    data["stats"] = _celery_stats(request)
+    return JsonResponse(data)
+
+
+@celery_superuser_required
+def celery_lab_receipt(request, task_id):
+    """Download a demo PDF receipt. Only the superuser who created it can download it (404 for anyone else)."""
+    if request.method not in ("GET", "HEAD"):
+        return HttpResponseNotAllowed(["GET"])
+    if not celery_lab.TASK_ID_RE.match(task_id):
+        raise Http404("No such receipt.")
+    try:
+        record = celery_lab.store().hgetall(celery_lab.task_key(task_id))
+    except celery_lab.redis.RedisError:
+        return render(request, "bank/forbidden.html", {"forbidden_title": "Lab storage unavailable",
+                      "forbidden_message": "the lab cannot check this receipt right now (Redis is unavailable)."}, status=503)
+    if not record or record.get("owner") != str(request.user.pk) or record.get("demo") != "receipt":
+        raise Http404("No such receipt.")
+    path = celery_lab.receipt_path(request.user.pk, task_id)
+    if not path.is_file():
+        raise Http404("No such receipt.")
+    return FileResponse(path.open("rb"), as_attachment=True, content_type="application/pdf",
+                        filename=f"hamro-bank-demo-receipt-{task_id[:8]}.pdf")

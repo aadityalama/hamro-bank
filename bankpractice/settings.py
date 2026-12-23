@@ -184,6 +184,84 @@ else:
     raise ValueError(f"Unknown CACHE_BACKEND {CACHE_BACKEND!r}. Use 'redis' or 'memory'.")
 
 
+# Celery (Step 14F.2, Celery Background Tasks & Scheduling Lab). bankpractice/celery.py reads every
+# CELERY_* setting below. Redis databases on the same local server, one job each:
+#   0 = Django Channels (REDIS_URL)   1 = cache (CACHE_REDIS_URL)
+#   2 = Celery broker (task queue)    3 = Celery task results and the lab's task tracking
+# and every key Celery writes starts with CELERY_KEY_PREFIX (kombu/Celery "global_keyprefix").
+# Only the lab sends tasks: deposits, withdrawals, transfers and balances never go through Celery.
+CELERY_BROKER_URL = os.environ.get('CELERY_BROKER_URL', 'redis://127.0.0.1:6379/2')
+CELERY_RESULT_BACKEND = os.environ.get('CELERY_RESULT_BACKEND', 'redis://127.0.0.1:6379/3')
+CELERY_KEY_PREFIX = os.environ.get('CELERY_KEY_PREFIX', 'hamro_bank:celery:')
+CELERY_TASK_DEFAULT_QUEUE = os.environ.get('CELERY_TASK_DEFAULT_QUEUE', 'hamro_bank')
+
+
+def _redis_target(url):
+    """'redis://host:port/db' -> (host, port, db) so two URLs can be compared database by database."""
+    from urllib.parse import urlparse
+    parts = urlparse(url)
+    db = (parts.path or '/0').strip('/') or '0'
+    return (parts.hostname or 'localhost', parts.port or 6379, db)
+
+
+_celery_targets = {'CELERY_BROKER_URL': _redis_target(CELERY_BROKER_URL),
+                   'CELERY_RESULT_BACKEND': _redis_target(CELERY_RESULT_BACKEND)}
+for _name, _target in _celery_targets.items():
+    for _other_name, _other_url in (('REDIS_URL', REDIS_URL), ('CACHE_REDIS_URL', CACHE_REDIS_URL)):
+        if _target == _redis_target(_other_url):
+            raise ImproperlyConfigured(f'{_name} must use a different Redis database from {_other_name} '
+                                       '(defaults: broker database 2, results database 3).')
+if _celery_targets['CELERY_BROKER_URL'] == _celery_targets['CELERY_RESULT_BACKEND']:
+    raise ImproperlyConfigured('CELERY_BROKER_URL and CELERY_RESULT_BACKEND must use different Redis databases.')
+if not CELERY_KEY_PREFIX.endswith(':'):
+    raise ImproperlyConfigured("CELERY_KEY_PREFIX must end with ':' (for example hamro_bank:celery:).")
+
+# Short timeouts: when Redis is down, sending a task fails within about a second instead of hanging a page.
+_celery_socket = {'socket_connect_timeout': 1, 'socket_timeout': 5}
+CELERY_BROKER_TRANSPORT_OPTIONS = {'global_keyprefix': CELERY_KEY_PREFIX, 'visibility_timeout': 3600, **_celery_socket}
+CELERY_RESULT_BACKEND_TRANSPORT_OPTIONS = {'global_keyprefix': CELERY_KEY_PREFIX}
+CELERY_REDIS_SOCKET_CONNECT_TIMEOUT = 1
+CELERY_REDIS_SOCKET_TIMEOUT = 5
+CELERY_BROKER_CONNECTION_TIMEOUT = 1
+CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = True     # a worker started before Redis keeps trying to connect
+CELERY_TASK_PUBLISH_RETRY_POLICY = {'max_retries': 1, 'interval_start': 0, 'interval_step': 0.2, 'interval_max': 0.2}
+
+# JSON only: a worker never unpickles data, and task arguments stay readable.
+CELERY_TASK_SERIALIZER = 'json'
+CELERY_RESULT_SERIALIZER = 'json'
+CELERY_ACCEPT_CONTENT = ['json']
+CELERY_RESULT_ACCEPT_CONTENT = ['json']
+
+CELERY_TIMEZONE = 'UTC'                 # same as TIME_ZONE below
+CELERY_ENABLE_UTC = True
+CELERY_RESULT_EXPIRES = int(os.environ.get('CELERY_RESULT_EXPIRES', '3600'))           # seconds results stay in Redis
+CELERY_TASK_TIME_LIMIT = int(os.environ.get('CELERY_TASK_TIME_LIMIT', '60'))           # hard limit: the task is killed
+CELERY_TASK_SOFT_TIME_LIMIT = int(os.environ.get('CELERY_TASK_SOFT_TIME_LIMIT', '45'))  # SoftTimeLimitExceeded first
+CELERY_TASK_TRACK_STARTED = True        # report STARTED while a task runs (not only PENDING -> SUCCESS)
+CELERY_WORKER_PREFETCH_MULTIPLIER = 1   # a worker reserves one task at a time per process
+CELERY_WORKER_HIJACK_ROOT_LOGGER = False
+
+# The Celery Tasks Lab (account/celery_lab.py).
+CELERY_LAB_QUEUE = os.environ.get('CELERY_LAB_QUEUE', CELERY_TASK_DEFAULT_QUEUE)
+CELERY_LAB_PREFIX = os.environ.get('CELERY_LAB_PREFIX', 'hamro_bank:celerylab')  # lab task tracking, Redis database 3
+CELERY_LAB_TTL = int(os.environ.get('CELERY_LAB_TTL', '3600'))                    # seconds lab records are kept
+CELERY_LAB_SLOW_SECONDS = float(os.environ.get('CELERY_LAB_SLOW_SECONDS', '2'))   # the simulated slow job
+CELERY_LAB_BEAT_SECONDS = float(os.environ.get('CELERY_LAB_BEAT_SECONDS', '30'))  # how often Beat sends the lab task
+# Generated demo PDF receipts: outside the static folders, served only through a superuser-only view.
+CELERY_LAB_ARTIFACT_DIR = Path(os.environ.get('CELERY_LAB_ARTIFACT_DIR', BASE_DIR / 'var' / 'celery_lab'))
+CELERY_BEAT_SCHEDULE_FILENAME = os.environ.get('CELERY_BEAT_SCHEDULE_FILENAME',
+                                               str(BASE_DIR / 'var' / 'celerybeat-schedule'))
+CELERY_BEAT_SCHEDULE = {
+    # Beat sends this every CELERY_LAB_BEAT_SECONDS. The task only records a tick while a superuser has
+    # switched the schedule on in the lab (it switches itself off again after 10 minutes).
+    'celery-lab-scheduled-tick': {
+        'task': 'account.tasks.lab_scheduled_tick',
+        'schedule': CELERY_LAB_BEAT_SECONDS,
+        'options': {'queue': CELERY_LAB_QUEUE, 'expires': CELERY_LAB_BEAT_SECONDS},
+    },
+}
+
+
 # Database
 # https://docs.djangoproject.com/en/6.1/ref/settings/#databases
 

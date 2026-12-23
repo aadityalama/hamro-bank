@@ -854,3 +854,29 @@ a.lab-card:hover { border-color: rgba(96, 165, 250, 0.5); transform: translateY(
 @media (max-width: 380px) {
   .cache-stats { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* ---------- Step 14F.2: Celery Tasks Lab (reuses the 14F.1 lab layout classes) ---------- */
+.celery-lab { display: flex; flex-direction: column; gap: var(--space-5); min-width: 0; }
+.celery-controls { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.celery-controls .btn { white-space: normal; text-align: left; justify-content: flex-start; }
+.celery-note { display: block; margin-top: 2px; font-weight: 400; overflow-wrap: anywhere; }
+.celery-result { overflow-wrap: anywhere; }
+.celery-table { min-width: 860px; }
+.celery-command { margin: 0 0 var(--space-3); padding: var(--space-3) var(--space-4); border: 1px solid var(--border); border-radius: 12px;
+  background: rgba(15, 23, 42, 0.6); overflow-x: auto; font-size: 0.82rem; }
+.celery-badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.72rem; font-weight: 700; letter-spacing: 0.04em;
+  border: 1px solid var(--border); background: var(--elevated); color: var(--muted); white-space: nowrap; }
+.celery-badge.is-success, .celery-badge.is-committed, .celery-badge.is-doneinrequest { color: #86EFAC; border-color: rgba(34, 197, 94, 0.4); background: var(--success-soft); }
+.celery-badge.is-pending, .celery-badge.is-retry, .celery-badge.is-notsentyet, .celery-badge.is-notsent, .celery-badge.is-skipped { color: #FCD34D; border-color: rgba(245, 158, 11, 0.4); background: var(--warning-soft); }
+.celery-badge.is-started, .celery-badge.is-sent { color: var(--accent); border-color: rgba(96, 165, 250, 0.4); background: var(--primary-soft); }
+.celery-badge.is-failure, .celery-badge.is-not_queued, .celery-badge.is-revoked, .celery-badge.is-notsaved { color: #FCA5A5; border-color: rgba(239, 68, 68, 0.4); background: var(--error-soft); }
+.celery-lab .section-head { flex-wrap: wrap; gap: var(--space-2); }
+
+@media (max-width: 1024px) {
+  .celery-controls { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 900px) {
+  .celery-controls { grid-template-columns: minmax(0, 1fr); }
+  .celery-table { min-width: 0; }
+  .celery-table tbody tr.celery-empty { display: block; }
+}
